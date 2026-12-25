@@ -48,9 +48,8 @@ pub struct MemRequest {
 extern "C" {
     static kver: u32;
     static has_syscall_wrapper: i32;
+    static kallsyms_lookup_name: unsafe extern "C" fn(*const c_char) -> u64;
     fn current_uid() -> u32;
-    fn kallsyms_lookup_name(name: *const c_char) -> u64;
-    fn printk(fmt: *const c_char, ...) -> c_int;
     fn hook_wrap(func: *mut c_void, narg: c_int, before: *const c_void, after: *const c_void, udata: *mut c_void) -> c_int;
     fn hook_unwrap_remove(func: *mut c_void, before: *const c_void, after: *const c_void, remove: c_int);
     #[cfg(feature = "kp013")]
@@ -289,7 +288,6 @@ unsafe extern "C" fn before_fsnotify(fargs: *mut HookFargs, _udata: *mut c_void)
 pub extern "C" fn kpm_init(args: *const c_char, _reserved: *const c_char) -> c_int {
     unsafe {
         if !resolve_symbols() {
-            printk(b"[-] [INVISIBLEX] symbol resolution failed\n\0".as_ptr() as *const c_char);
             return -2;
         }
 
@@ -311,7 +309,6 @@ pub extern "C" fn kpm_init(args: *const c_char, _reserved: *const c_char) -> c_i
         );
 
         if rc != 0 {
-            printk(b"[-] [INVISIBLEX] syscall hook failed: %d\n\0".as_ptr() as *const c_char, rc);
             return rc;
         }
 
