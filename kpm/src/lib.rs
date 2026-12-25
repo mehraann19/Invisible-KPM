@@ -47,7 +47,6 @@ pub struct MemRequest {
 #[allow(dead_code)]
 extern "C" {
     static kver: u32;
-    static has_syscall_wrapper: i32;
     static kallsyms_lookup_name: unsafe extern "C" fn(*const c_char) -> u64;
     fn current_uid() -> u32;
     fn hook_wrap(func: *mut c_void, narg: c_int, before: *const c_void, after: *const c_void, udata: *mut c_void) -> c_int;
@@ -153,35 +152,21 @@ unsafe fn resolve_symbols() -> bool {
     true
 }
 
-unsafe fn read_regs(fargs: *mut HookFargs) -> *mut u64 {
-    let raw = (*fargs).args[0] as *mut u64;
-    if has_syscall_wrapper != 0 {
-        *(raw as *mut *mut u64)
-    } else {
-        raw
-    }
-}
-
 unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void) {
-    if !HOOK_ACTIVE.load(Ordering::Relaxed) {
+    if !HOOK_ACTIVE.load(Ordering::Relaxed) || fargs.is_null() {
         return;
     }
     if current_uid() != 0 {
         return;
     }
 
-    let regs = read_regs(fargs);
-    if regs.is_null() {
-        return;
-    }
-
-    let magic = *regs.add(0);
+    let magic = (*fargs).args[0];
     if magic != IVX_MAGIC {
         return;
     }
 
-    let cmd = *regs.add(1);
-    let arg = *regs.add(2);
+    let cmd = (*fargs).args[1];
+    let arg = (*fargs).args[2];
 
     (*fargs).skip_origin = 1;
 
@@ -245,7 +230,6 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
         _ => (-22i64) as u64,
     };
 
-    *regs.add(0) = reply;
     (*fargs).ret = reply;
 }
 
