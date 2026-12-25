@@ -1,0 +1,384 @@
+#![no_std]
+
+use core::ffi::{c_char, c_int, c_void};
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+const NR_GETRESUID: c_int = 148;
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+
+const IVX_MAGIC: u64 = 0x49565850;
+const IVX_VERSION: u64 = 0x00010000;
+
+const CMD_PROBE: u64 = 0;
+const CMD_READ_MEM: u64 = 1;
+const CMD_WRITE_MEM: u64 = 2;
+const CMD_STATUS: u64 = 3;
+
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FSNOTIFY_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+#[repr(C)]
+pub struct HookFargs {
+    pub chain: *mut c_void,
+    pub ret: u64,
+    pub args: [u64; 12],
+}
+
+#[repr(C)]
+pub struct SyscallRegs {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+}
+
+#[repr(C)]
+pub struct MemRequest {
+    pub pid: i32,
+    pub flags: u32,
+    pub addr: u64,
+    pub buf: u64,
+    pub len: u64,
+}
+
+#[allow(dead_code)]
+extern "C" {
+    static kver: u32;
+    static has_syscall_wrapper: i32;
+    fn current_uid() -> u32;
+    fn kallsyms_lookup_name(name: *const c_char) -> u64;
+    fn printk(fmt: *const c_char, ...) -> c_int;
+    fn hook_wrap(func: *mut c_void, narg: c_int, before: *const c_void, after: *const c_void, udata: *mut c_void) -> c_int;
+    fn hook_unwrap_remove(func: *mut c_void, before: *const c_void, after: *const c_void, remove: c_int);
+    #[cfg(feature = "kp013")]
+    fn hook_syscalln_override(nr: c_int, narg: c_int, before: *const c_void, after: *const c_void, udata: *mut c_void) -> c_int;
+    #[cfg(feature = "kp013")]
+    fn unhook_syscalln(nr: c_int, before: *const c_void, after: *const c_void);
+    #[cfg(feature = "kp014")]
+    fn hook_syscalln_gated(nr: c_int, narg: c_int, before: *const c_void, after: *const c_void, udata: *mut c_void) -> c_int;
+    #[cfg(feature = "kp014")]
+    fn unhook_syscalln_gated(nr: c_int, before: *const c_void, after: *const c_void);
+}
+
+#[link_section = ".kpm.info"]
+#[used]
+static KPM_INFO: [u8; 110] = *b"name=INVISIBLEX\0version=1.0.0\0license=GPL V2\0author=sheikhmehraann\0description=InvisibleX Rust Memory Engine\0\0";
+
+#[link_section = ".kpm.init"]
+#[used]
+static KPM_INIT: extern "C" fn(*const c_char, *const c_char) -> c_int = kpm_init;
+
+#[link_section = ".kpm.exit"]
+#[used]
+static KPM_EXIT: extern "C" fn(*mut c_void) -> c_int = kpm_exit;
+
+#[link_section = ".kpm.ctl0"]
+#[used]
+static KPM_CTL0: extern "C" fn(*const c_char, *mut c_char, c_int) -> c_int = kpm_ctl0;
+
+type FindTaskByVpidFn = unsafe extern "C" fn(i32) -> *mut c_void;
+type GetTaskMmFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type MmputFn = unsafe extern "C" fn(*mut c_void);
+type AccessProcessVmFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, c_int, u32) -> c_int;
+type CopyFromUserFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> usize;
+type CopyToUserFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> usize;
+type VmallocFn = unsafe extern "C" fn(usize) -> *mut c_void;
+type VfreeFn = unsafe extern "C" fn(*const c_void);
+
+static mut FN_FIND_TASK: Option<FindTaskByVpidFn> = None;
+static mut FN_GET_TASK_MM: Option<GetTaskMmFn> = None;
+static mut FN_MMPUT: Option<MmputFn> = None;
+static mut FN_ACCESS_VM: Option<AccessProcessVmFn> = None;
+static mut FN_COPY_FROM_USER: Option<CopyFromUserFn> = None;
+static mut FN_COPY_TO_USER: Option<CopyToUserFn> = None;
+static mut FN_VMALLOC: Option<VmallocFn> = None;
+static mut FN_VFREE: Option<VfreeFn> = None;
+static mut FSNOTIFY_ADDR: *mut c_void = core::ptr::null_mut();
+
+unsafe fn lookup(name: &[u8]) -> u64 {
+    kallsyms_lookup_name(name.as_ptr() as *const c_char)
+}
+
+unsafe fn resolve_symbols() -> bool {
+    let find_task = lookup(b"find_task_by_vpid\0");
+    let get_mm = lookup(b"get_task_mm\0");
+    let mmput = lookup(b"mmput\0");
+    let access_vm = lookup(b"access_process_vm\0");
+    let mut cfu = lookup(b"__arch_copy_from_user\0");
+    if cfu == 0 {
+        cfu = lookup(b"_copy_from_user\0");
+    }
+    let mut ctu = lookup(b"__arch_copy_to_user\0");
+    if ctu == 0 {
+        ctu = lookup(b"_copy_to_user\0");
+    }
+    let mut vm = lookup(b"vmalloc\0");
+    if vm == 0 {
+        vm = lookup(b"vmalloc_noprof\0");
+    }
+    let vf = lookup(b"vfree\0");
+
+    if find_task == 0 || access_vm == 0 || cfu == 0 || ctu == 0 || vm == 0 || vf == 0 {
+        return false;
+    }
+
+    FN_FIND_TASK = Some(core::mem::transmute(find_task));
+    if get_mm != 0 {
+        FN_GET_TASK_MM = Some(core::mem::transmute(get_mm));
+    }
+    if mmput != 0 {
+        FN_MMPUT = Some(core::mem::transmute(mmput));
+    }
+    FN_ACCESS_VM = Some(core::mem::transmute(access_vm));
+    FN_COPY_FROM_USER = Some(core::mem::transmute(cfu));
+    FN_COPY_TO_USER = Some(core::mem::transmute(ctu));
+    FN_VMALLOC = Some(core::mem::transmute(vm));
+    FN_VFREE = Some(core::mem::transmute(vf));
+    FSNOTIFY_ADDR = lookup(b"fsnotify\0") as *mut c_void;
+    true
+}
+
+unsafe fn read_regs(fargs: *mut HookFargs) -> *mut u64 {
+    let raw = (*fargs).args[0] as *mut u64;
+    if has_syscall_wrapper != 0 {
+        *(raw as *mut *mut u64)
+    } else {
+        raw
+    }
+}
+
+unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void) {
+    if !HOOK_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    if current_uid() != 0 {
+        return;
+    }
+
+    let regs = read_regs(fargs);
+    if regs.is_null() {
+        return;
+    }
+
+    let magic = *regs.add(0);
+    if magic != IVX_MAGIC {
+        return;
+    }
+
+    let cmd = *regs.add(1);
+    let arg = *regs.add(2);
+
+    (*fargs).args[1] = 1;
+
+    match cmd {
+        CMD_PROBE => {
+            *regs.add(0) = IVX_VERSION;
+        }
+        CMD_STATUS => {
+            let state = ((kver as u64) << 8) | (FSNOTIFY_ACTIVE.load(Ordering::Relaxed) as u64);
+            *regs.add(0) = state;
+        }
+        CMD_READ_MEM | CMD_WRITE_MEM => {
+            let mut req = MemRequest {
+                pid: 0,
+                flags: 0,
+                addr: 0,
+                buf: 0,
+                len: 0,
+            };
+            let Some(cfu) = FN_COPY_FROM_USER else {
+                *regs.add(0) = (-38i64) as u64;
+                return;
+            };
+            if cfu(
+                &mut req as *mut MemRequest as *mut c_void,
+                arg as *const c_void,
+                core::mem::size_of::<MemRequest>(),
+            ) != 0
+            {
+                *regs.add(0) = (-14i64) as u64;
+                return;
+            }
+            if req.len == 0 || req.len > (4 * 1024 * 1024) {
+                *regs.add(0) = (-22i64) as u64;
+                return;
+            }
+
+            let Some(find_task) = FN_FIND_TASK else {
+                *regs.add(0) = (-38i64) as u64;
+                return;
+            };
+            let task = find_task(req.pid);
+            if task.is_null() {
+                *regs.add(0) = (-3i64) as u64;
+                return;
+            }
+
+            let (Some(vmalloc), Some(vfree), Some(access_vm), Some(ctu)) =
+                (FN_VMALLOC, FN_VFREE, FN_ACCESS_VM, FN_COPY_TO_USER)
+            else {
+                *regs.add(0) = (-38i64) as u64;
+                return;
+            };
+
+            let kbuf = vmalloc(req.len as usize);
+            if kbuf.is_null() {
+                *regs.add(0) = (-12i64) as u64;
+                return;
+            }
+
+            let rc = if cmd == CMD_READ_MEM {
+                let n = access_vm(task, req.addr, kbuf, req.len as c_int, 0);
+                if n > 0 && ctu(req.buf as *mut c_void, kbuf, n as usize) == 0 {
+                    n as i64
+                } else {
+                    -14
+                }
+            } else {
+                if cfu(kbuf, req.buf as *const c_void, req.len as usize) == 0 {
+                    let n = access_vm(task, req.addr, kbuf, req.len as c_int, 1);
+                    if n > 0 { n as i64 } else { -14 }
+                } else {
+                    -14
+                }
+            };
+
+            vfree(kbuf);
+            *regs.add(0) = rc as u64;
+        }
+        _ => {
+            *regs.add(0) = (-22i64) as u64;
+        }
+    }
+}
+
+unsafe extern "C" fn before_fsnotify(fargs: *mut HookFargs, _udata: *mut c_void) {
+    if !FSNOTIFY_ACTIVE.load(Ordering::Relaxed) || fargs.is_null() {
+        return;
+    }
+    let inode = (*fargs).args[2] as *const u8;
+    if inode.is_null() {
+        return;
+    }
+    let sb = *(inode.add(40) as *const *const u8);
+    if sb.is_null() {
+        return;
+    }
+    let magic = *(sb.add(96) as *const u64);
+    if magic == PROC_SUPER_MAGIC {
+        (*fargs).args[1] = 1;
+        (*fargs).ret = 0;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kpm_init(args: *const c_char, _reserved: *const c_char) -> c_int {
+    unsafe {
+        if !resolve_symbols() {
+            printk(b"[-] [INVISIBLEX] symbol resolution failed\n\0".as_ptr() as *const c_char);
+            return -2;
+        }
+
+        #[cfg(feature = "kp013")]
+        let rc = hook_syscalln_override(
+            NR_GETRESUID,
+            3,
+            before_getresuid as *const c_void,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        );
+        #[cfg(feature = "kp014")]
+        let rc = hook_syscalln_gated(
+            NR_GETRESUID,
+            3,
+            before_getresuid as *const c_void,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        );
+
+        if rc != 0 {
+            printk(b"[-] [INVISIBLEX] syscall hook failed: %d\n\0".as_ptr() as *const c_char, rc);
+            return rc;
+        }
+
+        if !FSNOTIFY_ADDR.is_null() {
+            let _ = hook_wrap(
+                FSNOTIFY_ADDR,
+                7,
+                before_fsnotify as *const c_void,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            );
+        }
+
+        if !args.is_null() && *args == b'o' as c_char && *args.add(1) == b'n' as c_char {
+            HOOK_ACTIVE.store(true, Ordering::Relaxed);
+        }
+
+        printk(b"[+] [INVISIBLEX] Rust KPM v1.0.0 loaded\n\0".as_ptr() as *const c_char);
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kpm_exit(_reserved: *mut c_void) -> c_int {
+    unsafe {
+        HOOK_ACTIVE.store(false, Ordering::Relaxed);
+        #[cfg(feature = "kp013")]
+        unhook_syscalln(NR_GETRESUID, before_getresuid as *const c_void, core::ptr::null());
+        #[cfg(feature = "kp014")]
+        unhook_syscalln_gated(NR_GETRESUID, before_getresuid as *const c_void, core::ptr::null());
+
+        if !FSNOTIFY_ADDR.is_null() {
+            hook_unwrap_remove(
+                FSNOTIFY_ADDR,
+                before_fsnotify as *const c_void,
+                core::ptr::null(),
+                1,
+            );
+        }
+        printk(b"[+] [INVISIBLEX] Rust KPM unloaded\n\0".as_ptr() as *const c_char);
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kpm_ctl0(ctl_args: *const c_char, out_msg: *mut c_char, outlen: c_int) -> c_int {
+    if ctl_args.is_null() {
+        return -22;
+    }
+    unsafe {
+        let len = (0..64).take_while(|&i| *ctl_args.add(i) != 0).count();
+        let slice = core::slice::from_raw_parts(ctl_args as *const u8, len);
+        let msg: &[u8] = match slice {
+            b"on" => {
+                HOOK_ACTIVE.store(true, Ordering::Relaxed);
+                b"active\0"
+            }
+            b"off" => {
+                HOOK_ACTIVE.store(false, Ordering::Relaxed);
+                b"inactive\0"
+            }
+            b"status" | b"info" => {
+                if HOOK_ACTIVE.load(Ordering::Relaxed) {
+                    b"active\0"
+                } else {
+                    b"inactive\0"
+                }
+            }
+            _ => b"unknown\0",
+        };
+        if !out_msg.is_null() && outlen > 0 {
+            let n = core::cmp::min(msg.len(), outlen as usize);
+            core::ptr::copy_nonoverlapping(msg.as_ptr(), out_msg as *mut u8, n);
+            *out_msg.add(n.saturating_sub(1)) = 0;
+        }
+        0
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}

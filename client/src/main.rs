@@ -1,0 +1,219 @@
+use std::env;
+use std::fs;
+use std::process;
+
+const NR_GETRESUID: libc::c_long = 148;
+const IVX_MAGIC: u64 = 0x49565850;
+const CMD_PROBE: u64 = 0;
+const CMD_READ_MEM: u64 = 1;
+const CMD_WRITE_MEM: u64 = 2;
+const CMD_STATUS: u64 = 3;
+
+#[repr(C)]
+struct MemRequest {
+    pid: i32,
+    flags: u32,
+    addr: u64,
+    buf: u64,
+    len: u64,
+}
+
+fn kpm_call(cmd: u64, arg: u64) -> i64 {
+    unsafe { libc::syscall(NR_GETRESUID, IVX_MAGIC, cmd, arg) as i64 }
+}
+
+fn probe() -> Result<u64, String> {
+    let ver = kpm_call(CMD_PROBE, 0);
+    if ver <= 0 {
+        return Err(format!("INVISIBLEX KPM not active (rc={})", ver));
+    }
+    Ok(ver as u64)
+}
+
+fn read_mem(pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; len];
+    let req = MemRequest {
+        pid,
+        flags: 0,
+        addr,
+        buf: out.as_mut_ptr() as u64,
+        len: len as u64,
+    };
+    let rc = kpm_call(CMD_READ_MEM, &req as *const MemRequest as u64);
+    if rc <= 0 {
+        return Err(format!("read_mem failed (rc={})", rc));
+    }
+    out.truncate(rc as usize);
+    Ok(out)
+}
+
+fn write_mem(pid: i32, addr: u64, data: &[u8]) -> Result<usize, String> {
+    let req = MemRequest {
+        pid,
+        flags: 0,
+        addr,
+        buf: data.as_ptr() as u64,
+        len: data.len() as u64,
+    };
+    let rc = kpm_call(CMD_WRITE_MEM, &req as *const MemRequest as u64);
+    if rc <= 0 {
+        return Err(format!("write_mem failed (rc={})", rc));
+    }
+    Ok(rc as usize)
+}
+
+fn find_pid(pkg: &str) -> Result<i32, String> {
+    let entries = fs::read_dir("/proc").map_err(|e| format!("failed to read /proc: {}", e))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<i32>() else { continue };
+        let Ok(cmd) = fs::read(entry.path().join("cmdline")) else { continue };
+        let proc_name = cmd.split(|&b| b == 0).next().unwrap_or(&[]);
+        if proc_name == pkg.as_bytes() {
+            return Ok(pid);
+        }
+    }
+    Err(format!("process {} not running", pkg))
+}
+
+fn find_module_base(pid: i32, lib: &str) -> Result<u64, String> {
+    let maps = fs::read_to_string(format!("/proc/{}/maps", pid))
+        .map_err(|e| format!("failed to read maps: {}", e))?;
+    for line in maps.lines() {
+        if line.contains(lib) {
+            if let Some(range) = line.split_whitespace().next() {
+                if let Some(start) = range.split('-').next() {
+                    return u64::from_str_radix(start, 16)
+                        .map_err(|_| "invalid map address".to_string());
+                }
+            }
+        }
+    }
+    Err(format!("module {} not found in pid {}", lib, pid))
+}
+
+fn parse_hex_bytes(hex_str: &str) -> Result<Vec<u8>, String> {
+    let clean = hex_str.trim().replace(' ', "");
+    if clean.is_empty() || clean.len() % 2 != 0 {
+        return Err("hex_bytes must be non-empty even length".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let b = u8::from_str_radix(&clean[i..i + 2], 16).map_err(|_| "invalid hex byte")?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn apply_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
+    let content = fs::read_to_string(conf_path)
+        .map_err(|e| format!("failed to read {}: {}", conf_path, e))?;
+    let mut applied = 0usize;
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() != 3 {
+            return Err(format!("invalid patch line {}: {}", idx + 1, line));
+        }
+        let lib = parts[0].trim();
+        let off = u64::from_str_radix(parts[1].trim().trim_start_matches("0x"), 16)
+            .map_err(|_| format!("invalid offset at line {}", idx + 1))?;
+        let bytes = parse_hex_bytes(parts[2])?;
+        let base = find_module_base(pid, lib)?;
+        let target = base.checked_add(off).ok_or("address overflow")?;
+        write_mem(pid, target, &bytes)?;
+        println!("patched {}:0x{:x} ({} bytes)", lib, off, bytes.len());
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().collect();
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        return Err("Usage: invisiblex <probe|status|pid <pkg>|base <pid> <lib>|read <pid> <hex_addr> <len>|write <pid> <hex_addr> <hex_bytes>|apply <pid> <patches.conf>>".to_string());
+    };
+
+    match cmd {
+        "probe" => {
+            let ver = probe()?;
+            println!("ok version=0x{:x}", ver);
+            Ok(())
+        }
+        "status" => {
+            let _ = probe()?;
+            let st = kpm_call(CMD_STATUS, 0);
+            println!("kver=0x{:x} fsnotify={}", (st >> 8) & 0xffffff, st & 1);
+            Ok(())
+        }
+        "pid" => {
+            let pkg = args.get(2).ok_or("missing package name")?;
+            let pid = find_pid(pkg)?;
+            println!("{}", pid);
+            Ok(())
+        }
+        "base" => {
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let lib = args.get(3).ok_or("missing lib")?;
+            let base = find_module_base(pid, lib)?;
+            println!("0x{:x}", base);
+            Ok(())
+        }
+        "read" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let addr = u64::from_str_radix(args.get(3).ok_or("missing addr")?.trim_start_matches("0x"), 16)
+                .map_err(|_| "invalid hex addr")?;
+            let len: usize = args.get(4).ok_or("missing len")?.parse().map_err(|_| "invalid len")?;
+            let bytes = read_mem(pid, addr, len)?;
+            for b in bytes {
+                print!("{:02x}", b);
+            }
+            println!();
+            Ok(())
+        }
+        "write" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let addr = u64::from_str_radix(args.get(3).ok_or("missing addr")?.trim_start_matches("0x"), 16)
+                .map_err(|_| "invalid hex addr")?;
+            let data = parse_hex_bytes(args.get(4).ok_or("missing hex_bytes")?)?;
+            let n = write_mem(pid, addr, &data)?;
+            println!("wrote {} bytes", n);
+            Ok(())
+        }
+        "apply" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let conf = args.get(3).ok_or("missing patches.conf path")?;
+            let n = apply_patches(pid, conf)?;
+            println!("applied {} patch(es)", n);
+            Ok(())
+        }
+        other => Err(format!("unknown command: {}", other)),
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{}", e);
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn magic_constant_matches_ascii() {
+        assert_eq!(super::IVX_MAGIC.to_be_bytes()[4..], *b"IVXP");
+    }
+
+    #[test]
+    fn hex_parser_accepts_spaced_bytes() {
+        assert_eq!(super::parse_hex_bytes("00 00 80 d2 c0 03 5f d6").unwrap(), vec![0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]);
+    }
+}

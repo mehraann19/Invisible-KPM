@@ -1,0 +1,66 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust targets and cross-linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu zip
+          rustup target add aarch64-unknown-linux-musl aarch64-unknown-none
+
+      - name: Build Rust client
+        working-directory: client
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo test
+          cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Build Rust KPMs (0.13.9 and 0.14.0)
+        working-directory: kpm
+        run: |
+          mkdir -p ../dist
+          cargo rustc --release --target aarch64-unknown-none --no-default-features --features kp013 -- --emit=obj
+          cp "$(ls -t target/aarch64-unknown-none/release/deps/invisiblex_kpm-*.o | head -n 1)" ../dist/invisiblex_013.kpm
+          cargo clean
+          cargo rustc --release --target aarch64-unknown-none --no-default-features --features kp014 -- --emit=obj
+          cp "$(ls -t target/aarch64-unknown-none/release/deps/invisiblex_kpm-*.o | head -n 1)" ../dist/invisiblex_014.kpm
+
+      - name: Package bundle
+        run: |
+          cp client/target/aarch64-unknown-linux-musl/release/invisiblex dist/invisiblex
+          cp scripts/invisiblex.sh dist/invisiblex.sh
+          cp scripts/patches.conf dist/patches.conf
+          chmod 0755 dist/invisiblex dist/invisiblex.sh
+          cd dist && zip -r ../Invisible-KPM.zip .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Invisible-KPM-${{ github.run_number }}
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-${{ github.run_number }}
+          name: v1.0.0-${{ github.run_number }}
+          files: Invisible-KPM.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
