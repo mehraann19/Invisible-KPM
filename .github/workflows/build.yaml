@@ -36,11 +36,12 @@ jobs:
         working-directory: kpm
         run: |
           mkdir -p ../dist
-          cargo rustc --release --target aarch64-unknown-none --no-default-features --features kp013 -- --emit=obj
-          cp "$(ls -t target/aarch64-unknown-none/release/deps/invisiblex_kpm-*.o | head -n 1)" ../dist/invisiblex_013.kpm
+          cargo build --release --target aarch64-unknown-none --no-default-features --features kp013
+          aarch64-linux-gnu-ld -r --whole-archive target/aarch64-unknown-none/release/libinvisiblex_kpm.a --no-whole-archive -o ../dist/invisiblex_013.kpm
           cargo clean
-          cargo rustc --release --target aarch64-unknown-none --no-default-features --features kp014 -- --emit=obj
-          cp "$(ls -t target/aarch64-unknown-none/release/deps/invisiblex_kpm-*.o | head -n 1)" ../dist/invisiblex_014.kpm
+          cargo build --release --target aarch64-unknown-none --no-default-features --features kp014
+          aarch64-linux-gnu-ld -r --whole-archive target/aarch64-unknown-none/release/libinvisiblex_kpm.a --no-whole-archive -o ../dist/invisiblex_014.kpm
+          readelf -h ../dist/invisiblex_013.kpm | grep -E "Type:|Machine:"
 
       - name: Package bundle
         run: |
