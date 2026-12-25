@@ -34,14 +34,19 @@ jobs:
 
       - name: Build Rust KPMs (0.13.9 and 0.14.0)
         working-directory: kpm
+        env:
+          RUSTFLAGS: "-C force-unwind-tables=no -C embed-bitcode=no"
         run: |
           mkdir -p ../dist
           cargo build --release --target aarch64-unknown-none --no-default-features --features kp013
-          aarch64-linux-gnu-ld -r --whole-archive target/aarch64-unknown-none/release/libinvisiblex_kpm.a --no-whole-archive -o ../dist/invisiblex_013.kpm
+          aarch64-linux-gnu-ld -r -u kpm_init -u kpm_exit -u kpm_ctl0 -u KPM_INFO -u KPM_INIT -u KPM_EXIT -u KPM_CTL0 target/aarch64-unknown-none/release/libinvisiblex_kpm.a -o ../dist/invisiblex_013.kpm
+          aarch64-linux-gnu-strip --strip-debug -R .eh_frame -R .rela.eh_frame -R .llvmbc -R .comment ../dist/invisiblex_013.kpm
           cargo clean
           cargo build --release --target aarch64-unknown-none --no-default-features --features kp014
-          aarch64-linux-gnu-ld -r --whole-archive target/aarch64-unknown-none/release/libinvisiblex_kpm.a --no-whole-archive -o ../dist/invisiblex_014.kpm
+          aarch64-linux-gnu-ld -r -u kpm_init -u kpm_exit -u kpm_ctl0 -u KPM_INFO -u KPM_INIT -u KPM_EXIT -u KPM_CTL0 target/aarch64-unknown-none/release/libinvisiblex_kpm.a -o ../dist/invisiblex_014.kpm
+          aarch64-linux-gnu-strip --strip-debug -R .eh_frame -R .rela.eh_frame -R .llvmbc -R .comment ../dist/invisiblex_014.kpm
           readelf -h ../dist/invisiblex_013.kpm | grep -E "Type:|Machine:"
+          ls -lh ../dist/*.kpm
 
       - name: Package bundle
         run: |

@@ -64,18 +64,22 @@ extern "C" {
 }
 
 #[link_section = ".kpm.info"]
+#[no_mangle]
 #[used]
 static KPM_INFO: [u8; 110] = *b"name=INVISIBLEX\0version=1.0.0\0license=GPL V2\0author=sheikhmehraann\0description=InvisibleX Rust Memory Engine\0\0";
 
 #[link_section = ".kpm.init"]
+#[no_mangle]
 #[used]
 static KPM_INIT: extern "C" fn(*const c_char, *const c_char) -> c_int = kpm_init;
 
 #[link_section = ".kpm.exit"]
+#[no_mangle]
 #[used]
 static KPM_EXIT: extern "C" fn(*mut c_void) -> c_int = kpm_exit;
 
 #[link_section = ".kpm.ctl0"]
+#[no_mangle]
 #[used]
 static KPM_CTL0: extern "C" fn(*const c_char, *mut c_char, c_int) -> c_int = kpm_ctl0;
 
