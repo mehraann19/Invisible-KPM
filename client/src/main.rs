@@ -106,9 +106,10 @@ fn parse_hex_bytes(hex_str: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn apply_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
+fn apply_patches(pid: i32, conf_path: &str, restore: bool) -> Result<usize, String> {
     let content = fs::read_to_string(conf_path)
         .map_err(|e| format!("failed to read {}: {}", conf_path, e))?;
+    let mut bases: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut applied = 0usize;
     for (idx, raw_line) in content.lines().enumerate() {
         let line = raw_line.trim();
@@ -116,18 +117,65 @@ fn apply_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
             continue;
         }
         let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() != 3 {
+        if parts.len() != 3 && parts.len() != 4 {
             return Err(format!("invalid patch line {}: {}", idx + 1, line));
         }
         let lib = parts[0].trim();
         let off = u64::from_str_radix(parts[1].trim().trim_start_matches("0x"), 16)
             .map_err(|_| format!("invalid offset at line {}", idx + 1))?;
-        let bytes = parse_hex_bytes(parts[2])?;
-        let base = find_module_base(pid, lib)?;
+        let patch_bytes = parse_hex_bytes(parts[2])?;
+        let expected_bytes = if parts.len() == 4 {
+            Some(parse_hex_bytes(parts[3])?)
+        } else {
+            None
+        };
+
+        let base = match bases.get(lib) {
+            Some(&b) => b,
+            None => {
+                let b = find_module_base(pid, lib)?;
+                bases.insert(lib.to_string(), b);
+                b
+            }
+        };
         let target = base.checked_add(off).ok_or("address overflow")?;
-        write_mem(pid, target, &bytes)?;
-        println!("patched {}:0x{:x} ({} bytes)", lib, off, bytes.len());
-        applied += 1;
+
+        if restore {
+            let Some(orig) = expected_bytes else {
+                continue;
+            };
+            let cur = read_mem(pid, target, orig.len())?;
+            if cur == orig {
+                continue;
+            }
+            if cur != patch_bytes {
+                return Err(format!("unexpected bytes at {}:0x{:x}, skipping restore", lib, off));
+            }
+            write_mem(pid, target, &orig)?;
+            println!("restored {}:0x{:x} ({} bytes)", lib, off, orig.len());
+            applied += 1;
+        } else {
+            if let Some(ref orig) = expected_bytes {
+                if orig.len() != patch_bytes.len() {
+                    return Err(format!("length mismatch at line {}", idx + 1));
+                }
+                let cur = read_mem(pid, target, orig.len())?;
+                if cur == patch_bytes {
+                    println!("already patched {}:0x{:x}", lib, off);
+                    applied += 1;
+                    continue;
+                }
+                if cur != *orig {
+                    return Err(format!(
+                        "prologue mismatch at {}:0x{:x} (expected {:02x?}, got {:02x?})",
+                        lib, off, orig, cur
+                    ));
+                }
+            }
+            write_mem(pid, target, &patch_bytes)?;
+            println!("patched {}:0x{:x} ({} bytes)", lib, off, patch_bytes.len());
+            applied += 1;
+        }
     }
     Ok(applied)
 }
@@ -135,7 +183,7 @@ fn apply_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
-        return Err("Usage: invisiblex <probe|status|pid <pkg>|base <pid> <lib>|read <pid> <hex_addr> <len>|write <pid> <hex_addr> <hex_bytes>|apply <pid> <patches.conf>>".to_string());
+        return Err("Usage: invisiblex <probe|status|pid <pkg>|base <pid> <lib>|read <pid> <hex_addr> <len>|write <pid> <hex_addr> <hex_bytes>|apply <pid> <patches.conf>|restore <pid> <patches.conf>>".to_string());
     };
 
     match cmd {
@@ -190,8 +238,16 @@ fn run() -> Result<(), String> {
             let _ = probe()?;
             let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
             let conf = args.get(3).ok_or("missing patches.conf path")?;
-            let n = apply_patches(pid, conf)?;
+            let n = apply_patches(pid, conf, false)?;
             println!("applied {} patch(es)", n);
+            Ok(())
+        }
+        "restore" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let conf = args.get(3).ok_or("missing patches.conf path")?;
+            let n = apply_patches(pid, conf, true)?;
+            println!("restored {} patch(es)", n);
             Ok(())
         }
         other => Err(format!("unknown command: {}", other)),

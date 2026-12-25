@@ -21,6 +21,8 @@ static FSNOTIFY_ACTIVE: AtomicBool = AtomicBool::new(true);
 #[repr(C)]
 pub struct HookFargs {
     pub chain: *mut c_void,
+    pub skip_origin: u64,
+    pub local: [u64; 8],
     pub ret: u64,
     pub args: [u64; 12],
 }
@@ -85,6 +87,7 @@ type CopyFromUserFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) ->
 type CopyToUserFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> usize;
 type VmallocFn = unsafe extern "C" fn(usize) -> *mut c_void;
 type VfreeFn = unsafe extern "C" fn(*const c_void);
+type CopyKernelNofaultFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
 
 static mut FN_FIND_TASK: Option<FindTaskByVpidFn> = None;
 static mut FN_GET_TASK_MM: Option<GetTaskMmFn> = None;
@@ -94,6 +97,7 @@ static mut FN_COPY_FROM_USER: Option<CopyFromUserFn> = None;
 static mut FN_COPY_TO_USER: Option<CopyToUserFn> = None;
 static mut FN_VMALLOC: Option<VmallocFn> = None;
 static mut FN_VFREE: Option<VfreeFn> = None;
+static mut FN_COPY_KERNEL_NOFAULT: Option<CopyKernelNofaultFn> = None;
 static mut FSNOTIFY_ADDR: *mut c_void = core::ptr::null_mut();
 
 unsafe fn lookup(name: &[u8]) -> u64 {
@@ -135,6 +139,13 @@ unsafe fn resolve_symbols() -> bool {
     FN_COPY_TO_USER = Some(core::mem::transmute(ctu));
     FN_VMALLOC = Some(core::mem::transmute(vm));
     FN_VFREE = Some(core::mem::transmute(vf));
+    let mut ckn = lookup(b"copy_from_kernel_nofault\0");
+    if ckn == 0 {
+        ckn = lookup(b"probe_kernel_read\0");
+    }
+    if ckn != 0 {
+        FN_COPY_KERNEL_NOFAULT = Some(core::mem::transmute(ckn));
+    }
     FSNOTIFY_ADDR = lookup(b"fsnotify\0") as *mut c_void;
     true
 }
@@ -169,16 +180,11 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
     let cmd = *regs.add(1);
     let arg = *regs.add(2);
 
-    (*fargs).args[1] = 1;
+    (*fargs).skip_origin = 1;
 
-    match cmd {
-        CMD_PROBE => {
-            *regs.add(0) = IVX_VERSION;
-        }
-        CMD_STATUS => {
-            let state = ((kver as u64) << 8) | (FSNOTIFY_ACTIVE.load(Ordering::Relaxed) as u64);
-            *regs.add(0) = state;
-        }
+    let reply: u64 = match cmd {
+        CMD_PROBE => IVX_VERSION,
+        CMD_STATUS => ((kver as u64) << 8) | (FSNOTIFY_ACTIVE.load(Ordering::Relaxed) as u64),
         CMD_READ_MEM | CMD_WRITE_MEM => {
             let mut req = MemRequest {
                 pid: 0,
@@ -187,87 +193,90 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
                 buf: 0,
                 len: 0,
             };
-            let Some(cfu) = FN_COPY_FROM_USER else {
-                *regs.add(0) = (-38i64) as u64;
-                return;
-            };
-            if cfu(
-                &mut req as *mut MemRequest as *mut c_void,
-                arg as *const c_void,
-                core::mem::size_of::<MemRequest>(),
-            ) != 0
-            {
-                *regs.add(0) = (-14i64) as u64;
-                return;
-            }
-            if req.len == 0 || req.len > (4 * 1024 * 1024) {
-                *regs.add(0) = (-22i64) as u64;
-                return;
-            }
-
-            let Some(find_task) = FN_FIND_TASK else {
-                *regs.add(0) = (-38i64) as u64;
-                return;
-            };
-            let task = find_task(req.pid);
-            if task.is_null() {
-                *regs.add(0) = (-3i64) as u64;
-                return;
-            }
-
-            let (Some(vmalloc), Some(vfree), Some(access_vm), Some(ctu)) =
-                (FN_VMALLOC, FN_VFREE, FN_ACCESS_VM, FN_COPY_TO_USER)
-            else {
-                *regs.add(0) = (-38i64) as u64;
-                return;
-            };
-
-            let kbuf = vmalloc(req.len as usize);
-            if kbuf.is_null() {
-                *regs.add(0) = (-12i64) as u64;
-                return;
-            }
-
-            let rc = if cmd == CMD_READ_MEM {
-                let n = access_vm(task, req.addr, kbuf, req.len as c_int, 0);
-                if n > 0 && ctu(req.buf as *mut c_void, kbuf, n as usize) == 0 {
-                    n as i64
-                } else {
+            let rc: i64 = if let Some(cfu) = FN_COPY_FROM_USER {
+                if cfu(
+                    &mut req as *mut MemRequest as *mut c_void,
+                    arg as *const c_void,
+                    core::mem::size_of::<MemRequest>(),
+                ) != 0
+                {
                     -14
+                } else if req.len == 0 || req.len > (4 * 1024 * 1024) {
+                    -22
+                } else if let (Some(find_task), Some(vmalloc), Some(vfree), Some(access_vm), Some(ctu)) =
+                    (FN_FIND_TASK, FN_VMALLOC, FN_VFREE, FN_ACCESS_VM, FN_COPY_TO_USER)
+                {
+                    let task = find_task(req.pid);
+                    if task.is_null() {
+                        -3
+                    } else {
+                        let kbuf = vmalloc(req.len as usize);
+                        if kbuf.is_null() {
+                            -12
+                        } else {
+                            let n = if cmd == CMD_READ_MEM {
+                                let r = access_vm(task, req.addr, kbuf, req.len as c_int, 0);
+                                if r > 0 && ctu(req.buf as *mut c_void, kbuf, r as usize) == 0 {
+                                    r as i64
+                                } else {
+                                    -14
+                                }
+                            } else if cfu(kbuf, req.buf as *const c_void, req.len as usize) == 0 {
+                                let r = access_vm(task, req.addr, kbuf, req.len as c_int, 1);
+                                if r > 0 { r as i64 } else { -14 }
+                            } else {
+                                -14
+                            };
+                            vfree(kbuf);
+                            n
+                        }
+                    }
+                } else {
+                    -38
                 }
             } else {
-                if cfu(kbuf, req.buf as *const c_void, req.len as usize) == 0 {
-                    let n = access_vm(task, req.addr, kbuf, req.len as c_int, 1);
-                    if n > 0 { n as i64 } else { -14 }
-                } else {
-                    -14
-                }
+                -38
             };
+            rc as u64
+        }
+        _ => (-22i64) as u64,
+    };
 
-            vfree(kbuf);
-            *regs.add(0) = rc as u64;
-        }
-        _ => {
-            *regs.add(0) = (-22i64) as u64;
-        }
+    *regs.add(0) = reply;
+    (*fargs).ret = reply;
+}
+
+unsafe fn read_kernel_u64(ptr: u64) -> Option<u64> {
+    if ptr < 0xffff_0000_0000_0000 || (ptr & 7) != 0 {
+        return None;
     }
+    let ckn = FN_COPY_KERNEL_NOFAULT?;
+    let mut val: u64 = 0;
+    if ckn(&mut val as *mut u64 as *mut c_void, ptr as *const c_void, 8) == 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+unsafe fn is_proc_inode(inode_ptr: u64) -> bool {
+    let Some(sb) = read_kernel_u64(inode_ptr.wrapping_add(40)) else {
+        return false;
+    };
+    let Some(magic) = read_kernel_u64(sb.wrapping_add(96)) else {
+        return false;
+    };
+    magic == PROC_SUPER_MAGIC
 }
 
 unsafe extern "C" fn before_fsnotify(fargs: *mut HookFargs, _udata: *mut c_void) {
     if !FSNOTIFY_ACTIVE.load(Ordering::Relaxed) || fargs.is_null() {
         return;
     }
-    let inode = (*fargs).args[2] as *const u8;
-    if inode.is_null() {
-        return;
-    }
-    let sb = *(inode.add(40) as *const *const u8);
-    if sb.is_null() {
-        return;
-    }
-    let magic = *(sb.add(96) as *const u64);
-    if magic == PROC_SUPER_MAGIC {
-        (*fargs).args[1] = 1;
+    let dir = (*fargs).args[3];
+    let inode = (*fargs).args[5];
+    if (dir != 0 && is_proc_inode(dir)) || (inode != 0 && is_proc_inode(inode)) {
+        (*fargs).skip_origin = 1;
         (*fargs).ret = 0;
     }
 }
@@ -316,7 +325,6 @@ pub extern "C" fn kpm_init(args: *const c_char, _reserved: *const c_char) -> c_i
             HOOK_ACTIVE.store(true, Ordering::Relaxed);
         }
 
-        printk(b"[+] [INVISIBLEX] Rust KPM v1.0.0 loaded\n\0".as_ptr() as *const c_char);
         0
     }
 }
@@ -338,7 +346,6 @@ pub extern "C" fn kpm_exit(_reserved: *mut c_void) -> c_int {
                 1,
             );
         }
-        printk(b"[+] [INVISIBLEX] Rust KPM unloaded\n\0".as_ptr() as *const c_char);
         0
     }
 }

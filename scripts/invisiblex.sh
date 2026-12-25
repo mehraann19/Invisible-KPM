@@ -1,37 +1,41 @@
 #!/system/bin/sh
-DIR="$(cd "$(dirname "$0")" && pwd)"
-PATH="$DIR:/data/adb/modules/KPatch-Next/bin:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH"
+set -eu
 
-if [ "$(id -u)" -ne 0 ]; then
-    echo "[-] Run as root"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+CLI="$DIR/invisiblex"
+CONF="${3:-$DIR/patches.conf}"
+PKG="${1:-com.garena.game.ffi}"
+KPM_KEY="${2:-}"
+
+if [ ! -x "$CLI" ]; then
+    chmod +x "$CLI"
+fi
+
+if ! "$CLI" probe >/dev/null 2>&1; then
+    if [ -n "$KPM_KEY" ] && command -v kpatch >/dev/null 2>&1; then
+        KPVER="$(kpatch "$KPM_KEY" kpver 2>/dev/null || echo 0)"
+        case "$KPVER" in
+            *0.14*|*0e0*) KPM="$DIR/invisiblex_014.kpm" ;;
+            *) KPM="$DIR/invisiblex_013.kpm" ;;
+        esac
+        kpatch "$KPM_KEY" kpm load "$KPM" "on"
+    fi
+fi
+
+"$CLI" probe
+"$CLI" status
+
+PID=""
+for _ in $(seq 1 30); do
+    PID="$("$CLI" pid "$PKG" 2>/dev/null || true)"
+    [ -n "$PID" ] && break
+    sleep 1
+done
+
+if [ -z "$PID" ]; then
+    echo "error: $PKG not running" >&2
     exit 1
 fi
 
-command -v kpatch >/dev/null 2>&1 || { echo "[-] kpatch not found"; exit 1; }
-command -v "$DIR/invisiblex" >/dev/null 2>&1 || { echo "[-] invisiblex binary not found in $DIR"; exit 1; }
-
-KPVER=$(kpatch kpver 2>/dev/null)
-case "$KPVER" in
-    0xe*|0x10*) KPM="$DIR/invisiblex_014.kpm" ;;
-    *) KPM="$DIR/invisiblex_013.kpm" ;;
-esac
-
-[ -f "$KPM" ] || { echo "[-] KPM not found: $KPM"; exit 1; }
-
-kpatch kpm unload INVISIBLEX >/dev/null 2>&1
-kpatch kpm load "$KPM" on || { echo "[-] Failed to load $KPM"; exit 1; }
-
-"$DIR/invisiblex" probe || exit 1
-"$DIR/invisiblex" status
-
-PKG="${1:-com.garena.game.ffi}"
-CONF="${2:-$DIR/patches.conf}"
-
-if [ -f "$CONF" ]; then
-    PID=$("$DIR/invisiblex" pid "$PKG" 2>/dev/null)
-    if [ -n "$PID" ]; then
-        "$DIR/invisiblex" apply "$PID" "$CONF"
-    else
-        echo "[*] $PKG not running; KPM ready for manual invisiblex commands"
-    fi
-fi
+echo "target pid=$PID ($PKG)"
+"$CLI" apply "$PID" "$CONF"
