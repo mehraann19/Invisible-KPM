@@ -16,7 +16,10 @@ import java.io.InputStreamReader;
 
 public class OverlayMain {
     private static LinearLayout panel;
+    private static WindowManager wm;
+    private static WindowManager.LayoutParams lp;
     private static Handler mainHandler;
+    private static boolean attached = false;
 
     public static void main(String[] args) throws Exception {
         if (Looper.myLooper() == null) {
@@ -27,7 +30,7 @@ public class OverlayMain {
         Class<?> atCls = Class.forName("android.app.ActivityThread");
         Object at = atCls.getMethod("systemMain").invoke(null);
         Context ctx = (Context) atCls.getMethod("getSystemContext").invoke(at);
-        WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+        wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
 
         panel = new LinearLayout(ctx);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -37,7 +40,6 @@ public class OverlayMain {
         bg.setCornerRadius(24f);
         bg.setStroke(2, 0xFF3A4154);
         panel.setBackground(bg);
-        panel.setVisibility(View.GONE);
 
         TextView title = new TextView(ctx);
         title.setText("INVISIBLEX");
@@ -46,7 +48,7 @@ public class OverlayMain {
         title.setPadding(0, 0, 0, 14);
         panel.addView(title);
 
-        final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+        lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -72,7 +74,9 @@ public class OverlayMain {
                     case MotionEvent.ACTION_MOVE:
                         lp.x = initX + (int) (ev.getRawX() - touchX);
                         lp.y = initY + (int) (ev.getRawY() - touchY);
-                        wm.updateViewLayout(panel, lp);
+                        if (attached) {
+                            wm.updateViewLayout(panel, lp);
+                        }
                         return true;
                 }
                 return false;
@@ -82,8 +86,7 @@ public class OverlayMain {
         addToggle(ctx, "Fast Gun Switch", "switch");
         addToggle(ctx, "Fast Reload", "reload");
         addToggle(ctx, "Aim Always Goes To Head", "head");
-
-        wm.addView(panel, lp);
+        addToggle(ctx, "No Recoil", "recoil");
 
         Thread reader = new Thread(() -> {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(System.in))) {
@@ -91,12 +94,29 @@ public class OverlayMain {
                 while ((line = br.readLine()) != null) {
                     final String cmd = line.trim();
                     if ("show".equals(cmd)) {
-                        mainHandler.post(() -> panel.setVisibility(View.VISIBLE));
+                        mainHandler.post(() -> {
+                            if (!attached) {
+                                try {
+                                    wm.addView(panel, lp);
+                                    attached = true;
+                                } catch (Throwable ignored) {}
+                            }
+                        });
                     } else if ("hide".equals(cmd)) {
-                        mainHandler.post(() -> panel.setVisibility(View.GONE));
+                        mainHandler.post(() -> {
+                            if (attached) {
+                                try {
+                                    wm.removeView(panel);
+                                } catch (Throwable ignored) {}
+                                attached = false;
+                            }
+                        });
                     } else if ("quit".equals(cmd)) {
                         mainHandler.post(() -> {
-                            try { wm.removeView(panel); } catch (Throwable ignored) {}
+                            if (attached) {
+                                try { wm.removeView(panel); } catch (Throwable ignored) {}
+                                attached = false;
+                            }
                             Looper.myLooper().quitSafely();
                         });
                         break;

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{self, Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NR_GETRESUID: libc::c_long = 148;
 const IVX_MAGIC: u64 = 0x49565850;
@@ -458,6 +458,7 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
         s.insert("switch".to_string());
         s.insert("reload".to_string());
         s.insert("head".to_string());
+        s.insert("recoil".to_string());
         s
     }));
 
@@ -519,6 +520,7 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
     }
 
     let mut visible = false;
+    let mut last_toggle = Instant::now() - Duration::from_secs(1);
     let mut buf = [0u8; 24];
     loop {
         if !Path::new(&format!("/proc/{}", pid)).exists() {
@@ -541,7 +543,8 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
                 }
             }
         }
-        if toggled {
+        if toggled && last_toggle.elapsed() >= Duration::from_millis(300) {
+            last_toggle = Instant::now();
             visible = !visible;
             let cmd = if visible { b"show\n".as_slice() } else { b"hide\n".as_slice() };
             let _ = child_in.write_all(cmd);
