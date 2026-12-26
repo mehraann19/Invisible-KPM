@@ -25,7 +25,8 @@ fn kpm_call(cmd: u64, arg: u64) -> i64 {
 fn probe() -> Result<u64, String> {
     let ver = kpm_call(CMD_PROBE, 0);
     if ver <= 0 {
-        return Err(format!("INVISIBLEX KPM not active (rc={})", ver));
+        let err = std::io::Error::last_os_error();
+        return Err(format!("INVISIBLEX KPM not active (rc={}, err={})", ver, err));
     }
     Ok(ver as u64)
 }

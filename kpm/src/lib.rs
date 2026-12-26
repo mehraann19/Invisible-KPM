@@ -15,7 +15,7 @@ const CMD_READ_MEM: u64 = 1;
 const CMD_WRITE_MEM: u64 = 2;
 const CMD_STATUS: u64 = 3;
 
-static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
 static FSNOTIFY_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 #[repr(C)]
