@@ -1,4 +1,3 @@
-import android.app.ActivityThread;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -21,14 +20,15 @@ public class OverlayMain {
     private static LinearLayout panel;
     private static Handler mainHandler;
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         if (Looper.myLooper() == null) {
             Looper.prepareMainLooper();
         }
         mainHandler = new Handler(Looper.getMainLooper());
 
-        ActivityThread at = ActivityThread.systemMain();
-        Context ctx = at.getSystemContext();
+        Class<?> atCls = Class.forName("android.app.ActivityThread");
+        Object at = atCls.getMethod("systemMain").invoke(null);
+        Context ctx = (Context) atCls.getMethod("getSystemContext").invoke(at);
         WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
 
         panel = new LinearLayout(ctx);
