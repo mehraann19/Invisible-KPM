@@ -375,9 +375,12 @@ pub extern "C" fn kpm_ctl0(ctl_args: *const c_char, out_msg: *mut c_char, outlen
             _ => b"unknown\0",
         };
         if !out_msg.is_null() && outlen > 0 {
-            let n = core::cmp::min(msg.len(), outlen as usize);
-            core::ptr::copy_nonoverlapping(msg.as_ptr(), out_msg as *mut u8, n);
-            *out_msg.add(n.saturating_sub(1)) = 0;
+            if let Some(ctu) = FN_COPY_TO_USER {
+                let n = core::cmp::min(msg.len(), (outlen as usize).saturating_sub(1));
+                let _ = ctu(out_msg as *mut c_void, msg.as_ptr() as *const c_void, n);
+                let nul: u8 = 0;
+                let _ = ctu(out_msg.add(n) as *mut c_void, &nul as *const u8 as *const c_void, 1);
+            }
         }
         0
     }
