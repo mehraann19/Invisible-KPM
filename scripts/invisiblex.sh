@@ -39,4 +39,12 @@ if [ -z "$PID" ]; then
 fi
 
 echo "target pid=$PID ($PKG)"
-"$CLI" hwbp-apply "$PID" "$CONF"
+if [ -f "$DIR/overlay.dex" ] && [ -x /system/bin/app_process64 ]; then
+    pkill -f "invisiblex menu" >/dev/null 2>&1 || true
+    nohup "$CLI" menu "$PKG" "$CONF" >"$DIR/menu.log" 2>&1 &
+    sleep 1
+    cat "$DIR/menu.log"
+    echo "Volume Up: open/close InvisibleX overlay menu"
+else
+    "$CLI" hwbp-apply "$PID" "$CONF"
+fi

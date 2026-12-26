@@ -48,6 +48,16 @@ jobs:
           readelf -h ../dist/invisiblex_013.kpm | grep -E "Type:|Machine:"
           ls -lh ../dist/*.kpm
 
+      - name: Build Android overlay dex
+        run: |
+          mkdir -p dist overlay_build
+          ANDROID_JAR=$(ls -1 /usr/local/lib/android/sdk/platforms/android-*/android.jar | sort -V | tail -n 1)
+          D8_BIN=$(ls -1 /usr/local/lib/android/sdk/build-tools/*/d8 | sort -V | tail -n 1)
+          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d overlay_build overlay/OverlayMain.java
+          "$D8_BIN" --min-api 26 --output dist overlay_build/*.class
+          mv dist/classes.dex dist/overlay.dex
+          ls -lh dist/overlay.dex
+
       - name: Package bundle
         run: |
           cp client/target/aarch64-unknown-linux-musl/release/invisiblex dist/invisiblex

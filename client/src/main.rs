@@ -1,6 +1,13 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::process;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::{self, Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 const NR_GETRESUID: libc::c_long = 148;
 const IVX_MAGIC: u64 = 0x49565850;
@@ -246,10 +253,21 @@ fn parse_hwbp_mode(spec: &str) -> Result<(u32, u64), String> {
         let f: f32 = rest.parse().map_err(|_| format!("invalid f32 value: {}", rest))?;
         return Ok((3, f.to_bits() as u64));
     }
+    if s == "skip4" {
+        return Ok((4, 0));
+    }
     Err(format!("unknown hwbp mode: {}", s))
 }
 
 fn apply_hwbp_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
+    apply_hwbp_patches_filtered(pid, conf_path, None)
+}
+
+fn apply_hwbp_patches_filtered(
+    pid: i32,
+    conf_path: &str,
+    enabled_groups: Option<&HashSet<String>>,
+) -> Result<usize, String> {
     let caps = kpm_call(CMD_HWBP_CAPS, 0);
     if caps <= 0 {
         return Err(format!("hwbp caps unavailable (rc={})", caps));
@@ -261,14 +279,28 @@ fn apply_hwbp_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
         .map_err(|e| format!("failed to read {}: {}", conf_path, e))?;
     let mut bases: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut installed = 0usize;
+    let mut current_group = String::from("default");
 
     for (idx, raw_line) in content.lines().enumerate() {
         if installed >= caps as usize {
             break;
         }
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
+        }
+        if line.starts_with('#') {
+            if let Some(rest) = line.strip_prefix("# [group:") {
+                if let Some(g) = rest.split(']').next() {
+                    current_group = g.trim().to_string();
+                }
+            }
+            continue;
+        }
+        if let Some(groups) = enabled_groups {
+            if !groups.contains(&current_group) {
+                continue;
+            }
         }
         let parts: Vec<&str> = line.split(':').collect();
         if parts.len() < 5 {
@@ -409,8 +441,117 @@ fn run() -> Result<(), String> {
             println!("hwbp_hits={}", hits);
             Ok(())
         }
+        "menu" => {
+            let _ = probe()?;
+            let pkg = args.get(2).ok_or("missing package name")?;
+            let conf = args.get(3).ok_or("missing patches.conf path")?;
+            run_menu(pkg, conf)
+        }
         other => Err(format!("unknown command: {}", other)),
     }
+}
+
+fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
+    let pid = find_pid(pkg)?;
+    let groups = Arc::new(Mutex::new({
+        let mut s = HashSet::new();
+        s.insert("switch".to_string());
+        s.insert("reload".to_string());
+        s.insert("head".to_string());
+        s
+    }));
+
+    {
+        let g = groups.lock().unwrap();
+        let n = apply_hwbp_patches_filtered(pid, conf_path, Some(&g))?;
+        println!("menu armed {} hwbp(s) on pid={}", n, pid);
+    }
+
+    let dir = Path::new(conf_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("/data/local/tmp/invisiblex"));
+    let dex_path = dir.join("overlay.dex");
+    let cp_arg = format!("-Djava.class.path={}", dex_path.display());
+    let dir_str = dir.to_string_lossy().to_string();
+
+    let mut child: Child = Command::new("/system/bin/app_process64")
+        .args([&cp_arg, &dir_str, "OverlayMain"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("failed to spawn overlay: {}", e))?;
+
+    let mut child_in = child.stdin.take().ok_or("overlay stdin missing")?;
+    let child_out = child.stdout.take().ok_or("overlay stdout missing")?;
+
+    let groups_cl = Arc::clone(&groups);
+    let conf_owned = conf_path.to_string();
+    thread::spawn(move || {
+        let reader = BufReader::new(child_out);
+        for line in reader.lines().map_while(Result::ok) {
+            let parts: Vec<&str> = line.trim().split_whitespace().collect();
+            if parts.len() == 3 && parts[0] == "toggle" {
+                let key = parts[1].to_string();
+                let on = parts[2] == "1";
+                let mut g = groups_cl.lock().unwrap();
+                if on {
+                    g.insert(key);
+                } else {
+                    g.remove(&key);
+                }
+                if let Err(e) = apply_hwbp_patches_filtered(pid, &conf_owned, Some(&g)) {
+                    eprintln!("menu toggle apply error: {}", e);
+                }
+            }
+        }
+    });
+
+    let mut event_files = Vec::new();
+    for i in 0..12 {
+        let p = format!("/dev/input/event{}", i);
+        if let Ok(f) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&p)
+        {
+            event_files.push(f);
+        }
+    }
+
+    let mut visible = false;
+    let mut buf = [0u8; 24];
+    loop {
+        if !Path::new(&format!("/proc/{}", pid)).exists() {
+            let _ = kpm_call(CMD_HWBP_CLEAR, 0);
+            let _ = child_in.write_all(b"quit\n");
+            let _ = child_in.flush();
+            break;
+        }
+        let mut toggled = false;
+        for f in &mut event_files {
+            while let Ok(n) = f.read(&mut buf) {
+                if n < 24 {
+                    break;
+                }
+                let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
+                let ev_code = u16::from_ne_bytes([buf[18], buf[19]]);
+                let ev_val = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                if ev_type == 1 && ev_code == 115 && ev_val == 1 {
+                    toggled = true;
+                }
+            }
+        }
+        if toggled {
+            visible = !visible;
+            let cmd = if visible { b"show\n".as_slice() } else { b"hide\n".as_slice() };
+            let _ = child_in.write_all(cmd);
+            let _ = child_in.flush();
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.wait();
+    Ok(())
 }
 
 fn main() {

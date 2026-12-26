@@ -27,6 +27,7 @@ const MODE_RET_VOID: u32 = 0;
 const MODE_RET_F32: u32 = 1;
 const MODE_RET_U64: u32 = 2;
 const MODE_ADD_S1_MOV_X0_X19: u32 = 3;
+const MODE_SKIP_4: u32 = 4;
 const TASK_FPSIMD_OFF: usize = 3600;
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
@@ -522,6 +523,10 @@ unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw:
                     (*regs).pc = (*regs).pc.wrapping_add(4);
                     return;
                 }
+                MODE_SKIP_4 => {
+                    (*regs).pc = (*regs).pc.wrapping_add(4);
+                    return;
+                }
                 _ => {}
             }
             (*regs).pc = (*regs).regs[30];
@@ -563,7 +568,7 @@ unsafe fn hwbp_add(user_arg: u64) -> i64 {
     {
         return -14;
     }
-    if req.tid <= 0 || req.addr == 0 || req.mode > MODE_ADD_S1_MOV_X0_X19 {
+    if req.tid <= 0 || req.addr == 0 || req.mode > MODE_SKIP_4 {
         return -22;
     }
 
