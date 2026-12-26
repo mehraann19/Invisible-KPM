@@ -21,7 +21,8 @@ static FSNOTIFY_ACTIVE: AtomicBool = AtomicBool::new(true);
 #[repr(C)]
 pub struct HookFargs {
     pub chain: *mut c_void,
-    pub skip_origin: u64,
+    pub skip_origin: u32,
+    pub _pad0: u32,
     pub local: [u64; 8],
     pub ret: u64,
     pub args: [u64; 12],
