@@ -216,7 +216,7 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
                                     -14
                                 }
                             } else if cfu(kbuf, req.buf as *const c_void, req.len as usize) == 0 {
-                                let r = access_vm(task, req.addr, kbuf, req.len as c_int, 1);
+                                let r = access_vm(task, req.addr, kbuf, req.len as c_int, 0x11);
                                 if r > 0 { r as i64 } else { -14 }
                             } else {
                                 -14
