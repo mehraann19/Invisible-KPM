@@ -472,17 +472,12 @@ unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw:
                     core::arch::asm!("mrs {}, cpacr_el1", out(reg) cpacr, options(nomem, nostack));
                     let fpen = (cpacr >> 20) & 3;
                     if fpen == 3 {
-                        if let (Some(save), Some(update)) = (FN_FPSIMD_SAVE, FN_FPSIMD_UPDATE) {
-                            let mut fs = UserFpsimdState {
-                                vregs: [0; 32],
-                                fpsr: 0,
-                                fpcr: 0,
-                                _pad: [0; 2],
-                            };
-                            save(&mut fs);
-                            fs.vregs[0] = (slot.val_bits as u32) as u128;
-                            update(&fs);
-                        }
+                        let val = (slot.val_bits as u32) as u64;
+                        core::arch::asm!(
+                            ".inst 0x1e270120",
+                            in("x9") val,
+                            options(nomem, nostack)
+                        );
                     } else {
                         let cur: u64;
                         core::arch::asm!("mrs {}, sp_el0", out(reg) cur, options(nomem, nostack));
@@ -501,19 +496,18 @@ unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw:
                     core::arch::asm!("mrs {}, cpacr_el1", out(reg) cpacr, options(nomem, nostack));
                     let fpen = (cpacr >> 20) & 3;
                     if fpen == 3 {
-                        if let (Some(save), Some(update)) = (FN_FPSIMD_SAVE, FN_FPSIMD_UPDATE) {
-                            let mut fs = UserFpsimdState {
-                                vregs: [0; 32],
-                                fpsr: 0,
-                                fpcr: 0,
-                                _pad: [0; 2],
-                            };
-                            save(&mut fs);
-                            let cur_s1 = fs.vregs[1] as u32;
-                            let new_s1 = f32_add_soft(cur_s1, delta);
-                            fs.vregs[1] = (fs.vregs[1] & !0xffff_ffffu128) | (new_s1 as u128);
-                            update(&fs);
-                        }
+                        let cur_s1: u64;
+                        core::arch::asm!(
+                            ".inst 0x1e260029",
+                            out("x9") cur_s1,
+                            options(nomem, nostack)
+                        );
+                        let new_s1 = f32_add_soft(cur_s1 as u32, delta) as u64;
+                        core::arch::asm!(
+                            ".inst 0x1e270121",
+                            in("x9") new_s1,
+                            options(nomem, nostack)
+                        );
                     } else {
                         let cur: u64;
                         core::arch::asm!("mrs {}, sp_el0", out(reg) cur, options(nomem, nostack));
