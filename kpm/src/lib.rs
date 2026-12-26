@@ -26,6 +26,7 @@ const HW_BREAKPOINT_LEN_4: u64 = 4;
 const MODE_RET_VOID: u32 = 0;
 const MODE_RET_F32: u32 = 1;
 const MODE_RET_U64: u32 = 2;
+const TASK_FPSIMD_OFF: usize = 3600;
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
 static FSNOTIFY_ACTIVE: AtomicBool = AtomicBool::new(true);
@@ -402,16 +403,28 @@ unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw:
             slot.hits = slot.hits.wrapping_add(1);
             match slot.mode {
                 MODE_RET_F32 => {
-                    if let (Some(save), Some(update)) = (FN_FPSIMD_SAVE, FN_FPSIMD_UPDATE) {
-                        let mut fs = UserFpsimdState {
-                            vregs: [0; 32],
-                            fpsr: 0,
-                            fpcr: 0,
-                            _pad: [0; 2],
-                        };
-                        save(&mut fs);
-                        fs.vregs[0] = (slot.val_bits as u32) as u128;
-                        update(&fs);
+                    let cpacr: u64;
+                    core::arch::asm!("mrs {}, cpacr_el1", out(reg) cpacr, options(nomem, nostack));
+                    let fpen = (cpacr >> 20) & 3;
+                    if fpen == 3 {
+                        if let (Some(save), Some(update)) = (FN_FPSIMD_SAVE, FN_FPSIMD_UPDATE) {
+                            let mut fs = UserFpsimdState {
+                                vregs: [0; 32],
+                                fpsr: 0,
+                                fpcr: 0,
+                                _pad: [0; 2],
+                            };
+                            save(&mut fs);
+                            fs.vregs[0] = (slot.val_bits as u32) as u128;
+                            update(&fs);
+                        }
+                    } else {
+                        let cur: u64;
+                        core::arch::asm!("mrs {}, sp_el0", out(reg) cur, options(nomem, nostack));
+                        if cur >= 0xffff_0000_0000_0000 {
+                            let v0_ptr = (cur as *mut u8).add(TASK_FPSIMD_OFF) as *mut u128;
+                            *v0_ptr = (slot.val_bits as u32) as u128;
+                        }
                     }
                 }
                 MODE_RET_U64 => {
