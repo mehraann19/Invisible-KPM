@@ -569,7 +569,7 @@ unsafe fn hwbp_add(user_arg: u64) -> i64 {
     {
         return -14;
     }
-    if req.tid <= 0 || req.addr == 0 || req.mode > MODE_RET_U64 {
+    if req.tid <= 0 || req.addr == 0 || req.mode > MODE_ADD_S1_MOV_X0_X19 {
         return -22;
     }
 
