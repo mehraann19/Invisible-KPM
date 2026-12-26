@@ -81,15 +81,31 @@ fn find_pid(pkg: &str) -> Result<i32, String> {
 fn find_module_base(pid: i32, lib: &str) -> Result<u64, String> {
     let maps = fs::read_to_string(format!("/proc/{}/maps", pid))
         .map_err(|e| format!("failed to read maps: {}", e))?;
+    let mut last_zero_base: Option<u64> = None;
     for line in maps.lines() {
-        if line.contains(lib) {
-            if let Some(range) = line.split_whitespace().next() {
-                if let Some(start) = range.split('-').next() {
-                    return u64::from_str_radix(start, 16)
-                        .map_err(|_| "invalid map address".to_string());
-                }
-            }
+        if !line.contains(lib) {
+            continue;
         }
+        let mut cols = line.split_whitespace();
+        let Some(range) = cols.next() else { continue };
+        let Some(perms) = cols.next() else { continue };
+        let Some(offset_str) = cols.next() else { continue };
+        let Some(start_str) = range.split('-').next() else { continue };
+        let Ok(start) = u64::from_str_radix(start_str, 16) else { continue };
+        let Ok(offset) = u64::from_str_radix(offset_str, 16) else { continue };
+
+        if offset == 0 {
+            last_zero_base = Some(start);
+        }
+        if perms.contains('x') {
+            if let Some(base) = last_zero_base {
+                return Ok(base);
+            }
+            return Ok(start);
+        }
+    }
+    if let Some(base) = last_zero_base {
+        return Ok(base);
     }
     Err(format!("module {} not found in pid {}", lib, pid))
 }
