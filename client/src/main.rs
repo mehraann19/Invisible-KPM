@@ -242,6 +242,10 @@ fn parse_hwbp_mode(spec: &str) -> Result<(u32, u64), String> {
             .map_err(|_| format!("invalid u64 value: {}", rest))?;
         return Ok((2, v));
     }
+    if let Some(rest) = s.strip_prefix("add_s1=") {
+        let f: f32 = rest.parse().map_err(|_| format!("invalid f32 value: {}", rest))?;
+        return Ok((3, f.to_bits() as u64));
+    }
     Err(format!("unknown hwbp mode: {}", s))
 }
 

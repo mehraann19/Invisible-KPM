@@ -26,6 +26,7 @@ const HW_BREAKPOINT_LEN_4: u64 = 4;
 const MODE_RET_VOID: u32 = 0;
 const MODE_RET_F32: u32 = 1;
 const MODE_RET_U64: u32 = 2;
+const MODE_ADD_S1_MOV_X0_X19: u32 = 3;
 const TASK_FPSIMD_OFF: usize = 3600;
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
@@ -393,6 +394,70 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
     (*fargs).ret = reply;
 }
 
+fn f32_add_soft(a: u32, b: u32) -> u32 {
+    if (a & 0x7fff_ffff) == 0 {
+        return b;
+    }
+    if (b & 0x7fff_ffff) == 0 {
+        return a;
+    }
+    let mut sa = (a >> 31) & 1;
+    let mut sb = (b >> 31) & 1;
+    let mut ea = ((a >> 23) & 0xff) as i32;
+    let mut eb = ((b >> 23) & 0xff) as i32;
+    if ea == 0xff || eb == 0xff {
+        return a;
+    }
+    let mut ma = if ea != 0 { 0x80_0000 | (a & 0x7f_ffff) } else { (a & 0x7f_ffff) << 1 } << 3;
+    let mut mb = if eb != 0 { 0x80_0000 | (b & 0x7f_ffff) } else { (b & 0x7f_ffff) << 1 } << 3;
+    if ea == 0 {
+        ea = 1;
+    }
+    if eb == 0 {
+        eb = 1;
+    }
+    if ea < eb || (ea == eb && ma < mb) {
+        core::mem::swap(&mut ea, &mut eb);
+        core::mem::swap(&mut ma, &mut mb);
+        core::mem::swap(&mut sa, &mut sb);
+    }
+    let shift = (ea - eb) as u32;
+    if shift > 27 {
+        return (sa << 31) | (((ea as u32) & 0xff) << 23) | ((ma >> 3) & 0x7f_ffff);
+    }
+    let mb_aligned = mb >> shift;
+    let mut m = if sa == sb {
+        let sum = ma + mb_aligned;
+        if sum >= (1 << 27) {
+            ea += 1;
+            sum >> 1
+        } else {
+            sum
+        }
+    } else {
+        let mut diff = ma - mb_aligned;
+        if diff == 0 {
+            return 0;
+        }
+        while diff < (1 << 26) && ea > 1 {
+            diff <<= 1;
+            ea -= 1;
+        }
+        diff
+    };
+    if ea >= 0xff {
+        return (sa << 31) | 0x7f80_0000;
+    }
+    if (m & 4) != 0 && ((m & 3) != 0 || (m & 8) != 0) {
+        m += 8;
+        if m >= (1 << 27) {
+            m >>= 1;
+            ea += 1;
+        }
+    }
+    (sa << 31) | (((ea as u32) & 0xff) << 23) | ((m >> 3) & 0x7f_ffff)
+}
+
 unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw: *mut c_void) {
     if bp.is_null() || regs_raw.is_null() {
         return;
@@ -429,6 +494,39 @@ unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw:
                 }
                 MODE_RET_U64 => {
                     (*regs).regs[0] = slot.val_bits;
+                }
+                MODE_ADD_S1_MOV_X0_X19 => {
+                    let delta = slot.val_bits as u32;
+                    let cpacr: u64;
+                    core::arch::asm!("mrs {}, cpacr_el1", out(reg) cpacr, options(nomem, nostack));
+                    let fpen = (cpacr >> 20) & 3;
+                    if fpen == 3 {
+                        if let (Some(save), Some(update)) = (FN_FPSIMD_SAVE, FN_FPSIMD_UPDATE) {
+                            let mut fs = UserFpsimdState {
+                                vregs: [0; 32],
+                                fpsr: 0,
+                                fpcr: 0,
+                                _pad: [0; 2],
+                            };
+                            save(&mut fs);
+                            let cur_s1 = fs.vregs[1] as u32;
+                            let new_s1 = f32_add_soft(cur_s1, delta);
+                            fs.vregs[1] = (fs.vregs[1] & !0xffff_ffffu128) | (new_s1 as u128);
+                            update(&fs);
+                        }
+                    } else {
+                        let cur: u64;
+                        core::arch::asm!("mrs {}, sp_el0", out(reg) cur, options(nomem, nostack));
+                        if cur >= 0xffff_0000_0000_0000 {
+                            let v1_ptr = ((cur as *mut u8).add(TASK_FPSIMD_OFF) as *mut u128).add(1);
+                            let cur_v1 = *v1_ptr;
+                            let new_s1 = f32_add_soft(cur_v1 as u32, delta);
+                            *v1_ptr = (cur_v1 & !0xffff_ffffu128) | (new_s1 as u128);
+                        }
+                    }
+                    (*regs).regs[0] = (*regs).regs[19];
+                    (*regs).pc = (*regs).pc.wrapping_add(4);
+                    return;
                 }
                 _ => {}
             }
