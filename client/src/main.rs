@@ -8,6 +8,10 @@ const CMD_PROBE: u64 = 0;
 const CMD_READ_MEM: u64 = 1;
 const CMD_WRITE_MEM: u64 = 2;
 const CMD_STATUS: u64 = 3;
+const CMD_HWBP_CAPS: u64 = 4;
+const CMD_HWBP_ADD: u64 = 5;
+const CMD_HWBP_CLEAR: u64 = 6;
+const CMD_HWBP_STAT: u64 = 7;
 
 #[repr(C)]
 struct MemRequest {
@@ -16,6 +20,14 @@ struct MemRequest {
     addr: u64,
     buf: u64,
     len: u64,
+}
+
+#[repr(C)]
+struct HwbpRequest {
+    tid: i32,
+    mode: u32,
+    addr: u64,
+    val_bits: u64,
 }
 
 fn kpm_call(cmd: u64, arg: u64) -> i64 {
@@ -135,14 +147,14 @@ fn apply_patches(pid: i32, conf_path: &str, restore: bool) -> Result<usize, Stri
             continue;
         }
         let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() != 3 && parts.len() != 4 {
+        if parts.len() < 3 || parts.len() > 5 {
             return Err(format!("invalid patch line {}: {}", idx + 1, line));
         }
         let lib = parts[0].trim();
         let off = u64::from_str_radix(parts[1].trim().trim_start_matches("0x"), 16)
             .map_err(|_| format!("invalid offset at line {}", idx + 1))?;
         let patch_bytes = parse_hex_bytes(parts[2])?;
-        let expected_bytes = if parts.len() == 4 {
+        let expected_bytes = if parts.len() >= 4 && !parts[3].trim().is_empty() {
             Some(parse_hex_bytes(parts[3])?)
         } else {
             None
@@ -198,10 +210,109 @@ fn apply_patches(pid: i32, conf_path: &str, restore: bool) -> Result<usize, Stri
     Ok(applied)
 }
 
+fn find_unity_tid(pid: i32) -> i32 {
+    let task_dir = format!("/proc/{}/task", pid);
+    if let Ok(entries) = fs::read_dir(&task_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Ok(tid) = s.parse::<i32>() else { continue };
+            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                if comm.trim() == "UnityMain" {
+                    return tid;
+                }
+            }
+        }
+    }
+    pid
+}
+
+fn parse_hwbp_mode(spec: &str) -> Result<(u32, u64), String> {
+    let s = spec.trim();
+    if s == "ret" {
+        return Ok((0, 0));
+    }
+    if let Some(rest) = s.strip_prefix("f32=") {
+        let f: f32 = rest.parse().map_err(|_| format!("invalid f32 value: {}", rest))?;
+        return Ok((1, f.to_bits() as u64));
+    }
+    if let Some(rest) = s.strip_prefix("u64=") {
+        let v = u64::from_str_radix(rest.trim_start_matches("0x"), 16)
+            .or_else(|_| rest.parse::<u64>())
+            .map_err(|_| format!("invalid u64 value: {}", rest))?;
+        return Ok((2, v));
+    }
+    Err(format!("unknown hwbp mode: {}", s))
+}
+
+fn apply_hwbp_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
+    let caps = kpm_call(CMD_HWBP_CAPS, 0);
+    if caps <= 0 {
+        return Err(format!("hwbp caps unavailable (rc={})", caps));
+    }
+    let tid = find_unity_tid(pid);
+    let _ = kpm_call(CMD_HWBP_CLEAR, 0);
+
+    let content = fs::read_to_string(conf_path)
+        .map_err(|e| format!("failed to read {}: {}", conf_path, e))?;
+    let mut bases: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut installed = 0usize;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        if installed >= caps as usize {
+            break;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let lib = parts[0].trim();
+        let off = u64::from_str_radix(parts[1].trim().trim_start_matches("0x"), 16)
+            .map_err(|_| format!("invalid offset at line {}", idx + 1))?;
+        let expected_bytes = parse_hex_bytes(parts[3])?;
+        let (mode, val_bits) = parse_hwbp_mode(parts[4])?;
+
+        let base = match bases.get(lib) {
+            Some(&b) => b,
+            None => {
+                let b = find_module_base(pid, lib)?;
+                bases.insert(lib.to_string(), b);
+                b
+            }
+        };
+        let target = base.checked_add(off).ok_or("address overflow")?;
+        let cur = read_mem(pid, target, expected_bytes.len())?;
+        if cur != expected_bytes {
+            return Err(format!(
+                "prologue mismatch at {}:0x{:x} (expected {:02x?}, got {:02x?})",
+                lib, off, expected_bytes, cur
+            ));
+        }
+
+        let req = HwbpRequest {
+            tid,
+            mode,
+            addr: target,
+            val_bits,
+        };
+        let rc = kpm_call(CMD_HWBP_ADD, &req as *const HwbpRequest as u64);
+        if rc < 0 {
+            return Err(format!("hwbp add failed at {}:0x{:x} (rc={})", lib, off, rc));
+        }
+        println!("hwbp[{}] tid={} {}:0x{:x} mode={}", rc, tid, lib, off, parts[4].trim());
+        installed += 1;
+    }
+    Ok(installed)
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
-        return Err("Usage: invisiblex <probe|status|pid <pkg>|base <pid> <lib>|read <pid> <hex_addr> <len>|write <pid> <hex_addr> <hex_bytes>|apply <pid> <patches.conf>|restore <pid> <patches.conf>>".to_string());
+        return Err("Usage: invisiblex <probe|status|pid <pkg>|base <pid> <lib>|read <pid> <hex_addr> <len>|write <pid> <hex_addr> <hex_bytes>|apply <pid> <patches.conf>|restore <pid> <patches.conf>|hwbp-caps|hwbp-apply <pid> <patches.conf>|hwbp-clear|hwbp-stat>".to_string());
     };
 
     match cmd {
@@ -266,6 +377,32 @@ fn run() -> Result<(), String> {
             let conf = args.get(3).ok_or("missing patches.conf path")?;
             let n = apply_patches(pid, conf, true)?;
             println!("restored {} patch(es)", n);
+            Ok(())
+        }
+        "hwbp-caps" => {
+            let _ = probe()?;
+            let caps = kpm_call(CMD_HWBP_CAPS, 0);
+            println!("brp_slots={}", caps);
+            Ok(())
+        }
+        "hwbp-apply" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let conf = args.get(3).ok_or("missing patches.conf path")?;
+            let n = apply_hwbp_patches(pid, conf)?;
+            println!("armed {} hwbp(s)", n);
+            Ok(())
+        }
+        "hwbp-clear" => {
+            let _ = probe()?;
+            let _ = kpm_call(CMD_HWBP_CLEAR, 0);
+            println!("cleared hwbps");
+            Ok(())
+        }
+        "hwbp-stat" => {
+            let _ = probe()?;
+            let hits = kpm_call(CMD_HWBP_STAT, 0);
+            println!("hwbp_hits={}", hits);
             Ok(())
         }
         other => Err(format!("unknown command: {}", other)),

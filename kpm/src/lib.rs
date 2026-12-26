@@ -14,6 +14,18 @@ const CMD_PROBE: u64 = 0;
 const CMD_READ_MEM: u64 = 1;
 const CMD_WRITE_MEM: u64 = 2;
 const CMD_STATUS: u64 = 3;
+const CMD_HWBP_CAPS: u64 = 4;
+const CMD_HWBP_ADD: u64 = 5;
+const CMD_HWBP_CLEAR: u64 = 6;
+const CMD_HWBP_STAT: u64 = 7;
+
+const MAX_HWBP: usize = 8;
+const PERF_TYPE_BREAKPOINT: u32 = 5;
+const HW_BREAKPOINT_X: u32 = 4;
+const HW_BREAKPOINT_LEN_4: u64 = 4;
+const MODE_RET_VOID: u32 = 0;
+const MODE_RET_F32: u32 = 1;
+const MODE_RET_U64: u32 = 2;
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
 static FSNOTIFY_ACTIVE: AtomicBool = AtomicBool::new(true);
@@ -44,6 +56,76 @@ pub struct MemRequest {
     pub buf: u64,
     pub len: u64,
 }
+
+#[repr(C)]
+pub struct HwbpRequest {
+    pub tid: i32,
+    pub mode: u32,
+    pub addr: u64,
+    pub val_bits: u64,
+}
+
+#[repr(C)]
+struct PtRegs {
+    regs: [u64; 31],
+    sp: u64,
+    pc: u64,
+    pstate: u64,
+}
+
+#[repr(C)]
+struct UserFpsimdState {
+    vregs: [u128; 32],
+    fpsr: u32,
+    fpcr: u32,
+    _pad: [u32; 2],
+}
+
+#[repr(C)]
+struct PerfEventAttr {
+    type_: u32,
+    size: u32,
+    config: u64,
+    sample_period: u64,
+    sample_type: u64,
+    read_format: u64,
+    flags: u64,
+    wakeup_events: u32,
+    bp_type: u32,
+    bp_addr: u64,
+    bp_len: u64,
+    _rest: [u8; 64],
+}
+
+const _: () = assert!(core::mem::size_of::<UserFpsimdState>() == 528);
+const _: () = assert!(core::mem::size_of::<PerfEventAttr>() == 136);
+
+#[derive(Copy, Clone)]
+struct HwbpSlot {
+    active: bool,
+    tid: i32,
+    mode: u32,
+    addr: u64,
+    val_bits: u64,
+    hits: u64,
+    ev: *mut c_void,
+}
+
+impl HwbpSlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            tid: 0,
+            mode: 0,
+            addr: 0,
+            val_bits: 0,
+            hits: 0,
+            ev: core::ptr::null_mut(),
+        }
+    }
+}
+
+static mut HWBP_SLOTS: [HwbpSlot; MAX_HWBP] = [HwbpSlot::empty(); MAX_HWBP];
 
 #[allow(dead_code)]
 extern "C" {
@@ -91,6 +173,14 @@ type CopyToUserFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> u
 type VmallocFn = unsafe extern "C" fn(usize) -> *mut c_void;
 type VfreeFn = unsafe extern "C" fn(*const c_void);
 type CopyKernelNofaultFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
+type HwBreakpointSlotsFn = unsafe extern "C" fn(c_int) -> c_int;
+type RegisterUserHwbpFn = unsafe extern "C" fn(*mut PerfEventAttr, *const c_void, *mut c_void, *mut c_void) -> *mut c_void;
+type UnregisterHwbpFn = unsafe extern "C" fn(*mut c_void);
+type FpsimdSaveFn = unsafe extern "C" fn(*mut UserFpsimdState);
+type FpsimdUpdateFn = unsafe extern "C" fn(*const UserFpsimdState);
+type FindGetPidFn = unsafe extern "C" fn(i32) -> *mut c_void;
+type GetPidTaskFn = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
+type PutPidFn = unsafe extern "C" fn(*mut c_void);
 
 static mut FN_FIND_TASK: Option<FindTaskByVpidFn> = None;
 static mut FN_GET_TASK_MM: Option<GetTaskMmFn> = None;
@@ -101,6 +191,14 @@ static mut FN_COPY_TO_USER: Option<CopyToUserFn> = None;
 static mut FN_VMALLOC: Option<VmallocFn> = None;
 static mut FN_VFREE: Option<VfreeFn> = None;
 static mut FN_COPY_KERNEL_NOFAULT: Option<CopyKernelNofaultFn> = None;
+static mut FN_HWBP_SLOTS: Option<HwBreakpointSlotsFn> = None;
+static mut FN_REG_HWBP: Option<RegisterUserHwbpFn> = None;
+static mut FN_UNREG_HWBP: Option<UnregisterHwbpFn> = None;
+static mut FN_FPSIMD_SAVE: Option<FpsimdSaveFn> = None;
+static mut FN_FPSIMD_UPDATE: Option<FpsimdUpdateFn> = None;
+static mut FN_FIND_GET_PID: Option<FindGetPidFn> = None;
+static mut FN_GET_PID_TASK: Option<GetPidTaskFn> = None;
+static mut FN_PUT_PID: Option<PutPidFn> = None;
 static mut FSNOTIFY_ADDR: *mut c_void = core::ptr::null_mut();
 
 unsafe fn lookup(name: &[u8]) -> u64 {
@@ -149,6 +247,41 @@ unsafe fn resolve_symbols() -> bool {
     if ckn != 0 {
         FN_COPY_KERNEL_NOFAULT = Some(core::mem::transmute(ckn));
     }
+
+    let hslots = lookup(b"hw_breakpoint_slots\0");
+    let hreg = lookup(b"register_user_hw_breakpoint\0");
+    let hunreg = lookup(b"unregister_hw_breakpoint\0");
+    let fsave = lookup(b"fpsimd_save_state\0");
+    let fupd = lookup(b"fpsimd_update_current_state\0");
+    let fgpid = lookup(b"find_get_pid\0");
+    let gptask = lookup(b"get_pid_task\0");
+    let ppid = lookup(b"put_pid\0");
+
+    if hslots != 0 {
+        FN_HWBP_SLOTS = Some(core::mem::transmute(hslots));
+    }
+    if hreg != 0 {
+        FN_REG_HWBP = Some(core::mem::transmute(hreg));
+    }
+    if hunreg != 0 {
+        FN_UNREG_HWBP = Some(core::mem::transmute(hunreg));
+    }
+    if fsave != 0 {
+        FN_FPSIMD_SAVE = Some(core::mem::transmute(fsave));
+    }
+    if fupd != 0 {
+        FN_FPSIMD_UPDATE = Some(core::mem::transmute(fupd));
+    }
+    if fgpid != 0 {
+        FN_FIND_GET_PID = Some(core::mem::transmute(fgpid));
+    }
+    if gptask != 0 {
+        FN_GET_PID_TASK = Some(core::mem::transmute(gptask));
+    }
+    if ppid != 0 {
+        FN_PUT_PID = Some(core::mem::transmute(ppid));
+    }
+
     FSNOTIFY_ADDR = lookup(b"fsnotify\0") as *mut c_void;
     true
 }
@@ -239,11 +372,177 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
             };
             rc as u64
         }
+        CMD_HWBP_CAPS => {
+            if let Some(slots_fn) = FN_HWBP_SLOTS {
+                (slots_fn(0) as i64) as u64
+            } else {
+                (-38i64) as u64
+            }
+        }
+        CMD_HWBP_ADD => hwbp_add(arg) as u64,
+        CMD_HWBP_CLEAR => {
+            hwbp_clear_all();
+            0
+        }
+        CMD_HWBP_STAT => hwbp_total_hits(),
         _ => (-22i64) as u64,
     };
 
     *regs.add(0) = reply;
     (*fargs).ret = reply;
+}
+
+unsafe extern "C" fn hwbp_handler(bp: *mut c_void, _data: *mut c_void, regs_raw: *mut c_void) {
+    if bp.is_null() || regs_raw.is_null() {
+        return;
+    }
+    let regs = regs_raw as *mut PtRegs;
+    for slot in HWBP_SLOTS.iter_mut() {
+        if slot.active && slot.ev == bp {
+            slot.hits = slot.hits.wrapping_add(1);
+            match slot.mode {
+                MODE_RET_F32 => {
+                    if let (Some(save), Some(update)) = (FN_FPSIMD_SAVE, FN_FPSIMD_UPDATE) {
+                        let mut fs = UserFpsimdState {
+                            vregs: [0; 32],
+                            fpsr: 0,
+                            fpcr: 0,
+                            _pad: [0; 2],
+                        };
+                        save(&mut fs);
+                        fs.vregs[0] = (slot.val_bits as u32) as u128;
+                        update(&fs);
+                    }
+                }
+                MODE_RET_U64 => {
+                    (*regs).regs[0] = slot.val_bits;
+                }
+                _ => {}
+            }
+            (*regs).pc = (*regs).regs[30];
+            return;
+        }
+    }
+}
+
+unsafe fn is_err_or_null(p: *mut c_void) -> bool {
+    if p.is_null() {
+        return true;
+    }
+    let v = p as isize;
+    v < 0 && v >= -4095
+}
+
+unsafe fn hwbp_add(user_arg: u64) -> i64 {
+    let (Some(cfu), Some(reg), Some(fgpid), Some(gptask), Some(ppid)) = (
+        FN_COPY_FROM_USER,
+        FN_REG_HWBP,
+        FN_FIND_GET_PID,
+        FN_GET_PID_TASK,
+        FN_PUT_PID,
+    ) else {
+        return -38;
+    };
+
+    let mut req = HwbpRequest {
+        tid: 0,
+        mode: 0,
+        addr: 0,
+        val_bits: 0,
+    };
+    if cfu(
+        &mut req as *mut HwbpRequest as *mut c_void,
+        user_arg as *const c_void,
+        core::mem::size_of::<HwbpRequest>(),
+    ) != 0
+    {
+        return -14;
+    }
+    if req.tid <= 0 || req.addr == 0 || req.mode > MODE_RET_U64 {
+        return -22;
+    }
+
+    let mut free_idx: Option<usize> = None;
+    for (i, slot) in HWBP_SLOTS.iter().enumerate() {
+        if !slot.active {
+            free_idx = Some(i);
+            break;
+        }
+    }
+    let Some(idx) = free_idx else {
+        return -28;
+    };
+
+    let pid_s = fgpid(req.tid);
+    if pid_s.is_null() {
+        return -3;
+    }
+    let task = gptask(pid_s, 0);
+    ppid(pid_s);
+    if task.is_null() {
+        return -3;
+    }
+
+    let mut attr = PerfEventAttr {
+        type_: PERF_TYPE_BREAKPOINT,
+        size: core::mem::size_of::<PerfEventAttr>() as u32,
+        config: 0,
+        sample_period: 1,
+        sample_type: 0,
+        read_format: 0,
+        flags: (1 << 5) | (1 << 6),
+        wakeup_events: 0,
+        bp_type: HW_BREAKPOINT_X,
+        bp_addr: req.addr,
+        bp_len: HW_BREAKPOINT_LEN_4,
+        _rest: [0; 64],
+    };
+
+    let ev = reg(
+        &mut attr,
+        hwbp_handler as *const c_void,
+        &mut HWBP_SLOTS[idx] as *mut HwbpSlot as *mut c_void,
+        task,
+    );
+    if is_err_or_null(ev) {
+        let err = ev as isize;
+        return if err < 0 && err >= -4095 { err as i64 } else { -12 };
+    }
+
+    HWBP_SLOTS[idx] = HwbpSlot {
+        active: true,
+        tid: req.tid,
+        mode: req.mode,
+        addr: req.addr,
+        val_bits: req.val_bits,
+        hits: 0,
+        ev,
+    };
+    idx as i64
+}
+
+unsafe fn hwbp_clear_all() {
+    let Some(unreg) = FN_UNREG_HWBP else {
+        return;
+    };
+    for slot in HWBP_SLOTS.iter_mut() {
+        if slot.active && !slot.ev.is_null() {
+            slot.active = false;
+            let ev = slot.ev;
+            slot.ev = core::ptr::null_mut();
+            unreg(ev);
+        }
+    }
+}
+
+unsafe fn hwbp_total_hits() -> u64 {
+    let mut total = 0u64;
+    for slot in HWBP_SLOTS.iter() {
+        if slot.active {
+            total = total.wrapping_add(slot.hits);
+        }
+    }
+    total
 }
 
 unsafe fn read_kernel_u64(ptr: u64) -> Option<u64> {
@@ -331,6 +630,7 @@ pub extern "C" fn kpm_init(args: *const c_char, _reserved: *const c_char) -> c_i
 pub extern "C" fn kpm_exit(_reserved: *mut c_void) -> c_int {
     unsafe {
         HOOK_ACTIVE.store(false, Ordering::Relaxed);
+        hwbp_clear_all();
         #[cfg(feature = "kp013")]
         unhook_syscalln(NR_GETRESUID, before_getresuid as *const c_void, core::ptr::null());
         #[cfg(feature = "kp014")]

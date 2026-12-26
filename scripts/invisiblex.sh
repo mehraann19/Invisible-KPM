@@ -24,6 +24,7 @@ fi
 
 "$CLI" probe
 "$CLI" status
+"$CLI" hwbp-caps
 
 PID=""
 for _ in $(seq 1 30); do
@@ -38,4 +39,4 @@ if [ -z "$PID" ]; then
 fi
 
 echo "target pid=$PID ($PKG)"
-"$CLI" apply "$PID" "$CONF"
+"$CLI" hwbp-apply "$PID" "$CONF"
