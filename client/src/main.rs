@@ -58,7 +58,8 @@ fn write_mem(pid: i32, addr: u64, data: &[u8]) -> Result<usize, String> {
     };
     let rc = kpm_call(CMD_WRITE_MEM, &req as *const MemRequest as u64);
     if rc <= 0 {
-        return Err(format!("write_mem failed (rc={})", rc));
+        let err = std::io::Error::last_os_error();
+        return Err(format!("write_mem failed (rc={}, err={})", rc, err));
     }
     Ok(rc as usize)
 }
