@@ -471,11 +471,10 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
         .parent()
         .unwrap_or_else(|| Path::new("/data/local/tmp/invisiblex"));
     let dex_path = dir.join("overlay.dex");
-    let cp_arg = format!("-Djava.class.path={}", dex_path.display());
     let dir_str = dir.to_string_lossy().to_string();
-
     let mut child: Child = Command::new("/system/bin/app_process64")
-        .args([&cp_arg, &dir_str, "OverlayMain"])
+        .env("CLASSPATH", dex_path.to_string_lossy().as_ref())
+        .args([&dir_str, "OverlayMain"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

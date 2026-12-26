@@ -8,9 +8,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.CompoundButton;
 import android.widget.LinearLayout;
-import android.widget.Switch;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
@@ -127,16 +125,27 @@ public class OverlayMain {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         row.addView(tv, tvLp);
 
-        Switch sw = new Switch(ctx);
-        sw.setChecked(true);
-        sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+        final boolean[] state = new boolean[]{true};
+        final TextView btn = new TextView(ctx);
+        btn.setText("ON");
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(12f);
+        btn.setPadding(24, 10, 24, 10);
+        final GradientDrawable pill = new GradientDrawable();
+        pill.setCornerRadius(16f);
+        pill.setColor(0xFF2E7D32);
+        btn.setBackground(pill);
+        btn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                System.out.println("toggle " + key + " " + (isChecked ? "1" : "0"));
+            public void onClick(View v) {
+                state[0] = !state[0];
+                btn.setText(state[0] ? "ON" : "OFF");
+                pill.setColor(state[0] ? 0xFF2E7D32 : 0xFF454B5E);
+                System.out.println("toggle " + key + " " + (state[0] ? "1" : "0"));
                 System.out.flush();
             }
         });
-        row.addView(sw);
+        row.addView(btn);
         panel.addView(row);
     }
 }
