@@ -1,4 +1,5 @@
-/kpm/target/
-/client/target/
-/out/
+target/
+dist/
+dist_rel*/
 *.kpm
+*.zip
