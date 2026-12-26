@@ -161,13 +161,18 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
         return;
     }
 
-    let magic = (*fargs).args[0];
+    let regs = (*fargs).args[0] as *mut u64;
+    if regs.is_null() {
+        return;
+    }
+
+    let magic = *regs.add(0);
     if magic != IVX_MAGIC {
         return;
     }
 
-    let cmd = (*fargs).args[1];
-    let arg = (*fargs).args[2];
+    let cmd = *regs.add(1);
+    let arg = *regs.add(2);
 
     (*fargs).skip_origin = 1;
 
@@ -231,6 +236,7 @@ unsafe extern "C" fn before_getresuid(fargs: *mut HookFargs, _udata: *mut c_void
         _ => (-22i64) as u64,
     };
 
+    *regs.add(0) = reply;
     (*fargs).ret = reply;
 }
 
