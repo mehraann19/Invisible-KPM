@@ -48,15 +48,19 @@ jobs:
           readelf -h ../dist/invisiblex_013.kpm | grep -E "Type:|Machine:"
           ls -lh ../dist/*.kpm
 
-      - name: Build Android overlay dex
+      - name: Build Android overlay apk
         run: |
-          mkdir -p dist overlay_build
+          mkdir -p dist overlay_build overlay_dex
           ANDROID_JAR=$(ls -1 /usr/local/lib/android/sdk/platforms/android-*/android.jar | sort -V | tail -n 1)
-          D8_BIN=$(ls -1 /usr/local/lib/android/sdk/build-tools/*/d8 | sort -V | tail -n 1)
-          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d overlay_build overlay/OverlayMain.java
-          "$D8_BIN" --min-api 26 --output dist overlay_build/*.class
-          mv dist/classes.dex dist/overlay.dex
-          ls -lh dist/overlay.dex
+          BT_DIR=$(ls -1d /usr/local/lib/android/sdk/build-tools/* | sort -V | tail -n 1)
+          "$BT_DIR/aapt2" link -I "$ANDROID_JAR" --manifest overlay/AndroidManifest.xml -o overlay_build/unaligned.apk
+          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d overlay_build overlay/src/com/invisiblex/overlay/OverlayService.java
+          "$BT_DIR/d8" --min-api 26 --output overlay_dex $(find overlay_build -name '*.class')
+          cd overlay_dex && zip -u ../overlay_build/unaligned.apk classes.dex && cd ..
+          "$BT_DIR/zipalign" -f 4 overlay_build/unaligned.apk overlay_build/aligned.apk
+          keytool -genkeypair -v -keystore overlay_build/debug.jks -storepass android -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=InvisibleX"
+          "$BT_DIR/apksigner" sign --ks overlay_build/debug.jks --ks-pass pass:android --out dist/overlay.apk overlay_build/aligned.apk
+          ls -lh dist/overlay.apk
 
       - name: Package bundle
         run: |

@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{self, Child, Command, Stdio};
+use std::process::{self, Command};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -472,30 +472,36 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
     let dir = Path::new(conf_path)
         .parent()
         .unwrap_or_else(|| Path::new("/data/local/tmp/invisiblex"));
+    let apk_path = dir.join("overlay.apk");
+    if apk_path.exists() {
+        let _ = Command::new("/system/bin/pm")
+            .args(["install", "-r", apk_path.to_string_lossy().as_ref()])
+            .status();
+    }
     let _ = Command::new("/system/bin/appops")
-        .args(["set", "com.android.shell", "SYSTEM_ALERT_WINDOW", "allow"])
+        .args(["set", "com.invisiblex.overlay", "SYSTEM_ALERT_WINDOW", "allow"])
+        .status();
+    let _ = Command::new("/system/bin/am")
+        .args(["start-foreground-service", "-n", "com.invisiblex.overlay/.OverlayService"])
         .status();
 
-    let dex_path = dir.join("overlay.dex");
-    let dir_str = dir.to_string_lossy().to_string();
-    let mut child: Child = Command::new("/system/bin/app_process64")
-        .uid(2000)
-        .gid(2000)
-        .env("CLASSPATH", dex_path.to_string_lossy().as_ref())
-        .args([&dir_str, "OverlayMain"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("failed to spawn overlay: {}", e))?;
-
-    let mut child_in = child.stdin.take().ok_or("overlay stdin missing")?;
-    let child_out = child.stdout.take().ok_or("overlay stdout missing")?;
+    let mut stream_opt: Option<TcpStream> = None;
+    for _ in 0..20 {
+        if let Ok(s) = TcpStream::connect("127.0.0.1:47391") {
+            stream_opt = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    let mut sock_write = stream_opt.ok_or("failed to connect to OverlayService on 127.0.0.1:47391")?;
+    let sock_read = sock_write
+        .try_clone()
+        .map_err(|e| format!("failed to clone overlay socket: {}", e))?;
 
     let groups_cl = Arc::clone(&groups);
     let conf_owned = conf_path.to_string();
     thread::spawn(move || {
-        let reader = BufReader::new(child_out);
+        let reader = BufReader::new(sock_read);
         for line in reader.lines().map_while(Result::ok) {
             let parts: Vec<&str> = line.trim().split_whitespace().collect();
             if parts.len() == 3 && parts[0] == "toggle" {
@@ -532,8 +538,8 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
     loop {
         if !Path::new(&format!("/proc/{}", pid)).exists() {
             let _ = kpm_call(CMD_HWBP_CLEAR, 0);
-            let _ = child_in.write_all(b"quit\n");
-            let _ = child_in.flush();
+            let _ = sock_write.write_all(b"quit\n");
+            let _ = sock_write.flush();
             break;
         }
         let mut toggled = false;
@@ -554,12 +560,11 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
             last_toggle = Instant::now();
             visible = !visible;
             let cmd = if visible { b"show\n".as_slice() } else { b"hide\n".as_slice() };
-            let _ = child_in.write_all(cmd);
-            let _ = child_in.flush();
+            let _ = sock_write.write_all(cmd);
+            let _ = sock_write.flush();
         }
         thread::sleep(Duration::from_millis(25));
     }
-    let _ = child.wait();
     Ok(())
 }
 
