@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -471,9 +472,15 @@ fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
     let dir = Path::new(conf_path)
         .parent()
         .unwrap_or_else(|| Path::new("/data/local/tmp/invisiblex"));
+    let _ = Command::new("/system/bin/appops")
+        .args(["set", "com.android.shell", "SYSTEM_ALERT_WINDOW", "allow"])
+        .status();
+
     let dex_path = dir.join("overlay.dex");
     let dir_str = dir.to_string_lossy().to_string();
     let mut child: Child = Command::new("/system/bin/app_process64")
+        .uid(2000)
+        .gid(2000)
         .env("CLASSPATH", dex_path.to_string_lossy().as_ref())
         .args([&dir_str, "OverlayMain"])
         .stdin(Stdio::piped())

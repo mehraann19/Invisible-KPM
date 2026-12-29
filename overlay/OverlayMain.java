@@ -58,6 +58,7 @@ public class OverlayMain {
         lp.gravity = Gravity.TOP | Gravity.START;
         lp.x = 40;
         lp.y = 140;
+        lp.packageName = "com.android.shell";
 
         title.setOnTouchListener(new View.OnTouchListener() {
             private int initX, initY;
@@ -99,7 +100,9 @@ public class OverlayMain {
                                 try {
                                     wm.addView(panel, lp);
                                     attached = true;
-                                } catch (Throwable ignored) {}
+                                } catch (Throwable t) {
+                                    t.printStackTrace(System.err);
+                                }
                             }
                         });
                     } else if ("hide".equals(cmd)) {
@@ -107,7 +110,9 @@ public class OverlayMain {
                             if (attached) {
                                 try {
                                     wm.removeView(panel);
-                                } catch (Throwable ignored) {}
+                                } catch (Throwable t) {
+                                    t.printStackTrace(System.err);
+                                }
                                 attached = false;
                             }
                         });
