@@ -1,5 +1,7 @@
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -70,6 +72,7 @@ pub struct NpcEntry {
 }
 
 pub struct SharedState {
+    pub menu_open: bool,
     pub no_recoil: bool,
     pub aimbot: bool,
     pub hs_rate: u32,
@@ -86,6 +89,7 @@ pub struct SharedState {
 impl Default for SharedState {
     fn default() -> Self {
         Self {
+            menu_open: true,
             no_recoil: false,
             aimbot: false,
             hs_rate: 70,
@@ -537,6 +541,7 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<SharedState>>, running
                         }
                     }
                     "aimbot" => st.aimbot = parts[2] == "1",
+                    "menu" => st.menu_open = parts[2] == "1",
                     "hs_rate" => {
                         if let Ok(v) = parts[2].parse::<u32>() {
                             st.hs_rate = v.min(100);
@@ -560,10 +565,11 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<SharedState>>, running
                 let st = state.lock().unwrap();
                 let _ = writeln!(
                     stream,
-                    "STATUS kpm={} pid={} patches={} no_recoil={} hs_rate={} aimbot={} esp_loc={} esp_name={}",
+                    "STATUS kpm={} pid={} patches={} menu={} no_recoil={} hs_rate={} aimbot={} esp_loc={} esp_name={}",
                     if st.kpm_active { 1 } else { 0 },
                     st.target_pid,
                     st.working_patches,
+                    if st.menu_open { 1 } else { 0 },
                     if st.no_recoil { 1 } else { 0 },
                     st.hs_rate,
                     if st.aimbot { 1 } else { 0 },
@@ -601,6 +607,43 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<SharedState>>, running
     }
 }
 
+fn spawn_volume_up_watcher(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut files = Vec::new();
+        if let Ok(entries) = fs::read_dir("/dev/input") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if !s.starts_with("event") {
+                    continue;
+                }
+                if let Ok(f) = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(entry.path())
+                {
+                    files.push(f);
+                }
+            }
+        }
+        let mut buf = [0u8; 24];
+        while running.load(Ordering::Relaxed) {
+            for f in &mut files {
+                while f.read_exact(&mut buf).is_ok() {
+                    let ev_type = u16::from_le_bytes([buf[16], buf[17]]);
+                    let code = u16::from_le_bytes([buf[18], buf[19]]);
+                    let value = i32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                    if ev_type == 1 && code == 115 && value == 1 {
+                        let mut st = state.lock().unwrap();
+                        st.menu_open = !st.menu_open;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
 pub fn run_server(port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind 127.0.0.1:{}: {}", port, e))?;
@@ -615,6 +658,8 @@ pub fn run_server(port: u16) -> Result<(), String> {
         let mut st = state.lock().unwrap();
         st.kpm_active = probe().is_ok();
     }
+
+    spawn_volume_up_watcher(Arc::clone(&state), Arc::clone(&running));
 
     let state_worker = Arc::clone(&state);
     let running_worker = Arc::clone(&running);
@@ -747,7 +792,8 @@ pub fn run_server(port: u16) -> Result<(), String> {
             let local_alive =
                 read_u8(cached_pid, local_player + ATTACKABLE_IS_DEAD_OFF).unwrap_or(1) == 0;
 
-            let use_head = (tick_count.wrapping_mul(37) % 100) < (hs_rate as u64);
+            let burst_idx = tick_count / 35;
+            let use_head = hs_rate >= 100 || (hs_rate > 0 && ((burst_idx.wrapping_mul(37) % 100) < (hs_rate as u64)));
             let mut best_rot: Option<[f32; 4]> = None;
             let mut best_dist_sq = 250.0f32 * 250.0f32;
             let mut new_npcs = Vec::new();
@@ -850,7 +896,7 @@ pub fn run_server(port: u16) -> Result<(), String> {
 
             if want_aimbot && local_alive {
                 if let (Some(cr), Some(target_rot)) = (cur_rot, best_rot) {
-                    let next_rot = quat_slerp(cr, target_rot, 0.35);
+                    let next_rot = quat_slerp(cr, target_rot, 0.72);
                     let _ = write_quat(cached_pid, local_player + PLAYER_AIM_ROTATION_OFF, next_rot);
                 }
             }

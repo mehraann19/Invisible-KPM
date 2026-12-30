@@ -185,6 +185,7 @@ void net_loop() {
                     if (tok.rfind("kpm=", 0) == 0) kpm = (tok.substr(4) == "1");
                     else if (tok.rfind("pid=", 0) == 0) pid = std::atoi(tok.substr(4).c_str());
                     else if (tok.rfind("patches=", 0) == 0) patches = std::atoi(tok.substr(8).c_str());
+                    else if (tok.rfind("menu=", 0) == 0) g_menu_open.store(tok.substr(5) == "1");
                 }
             } else if (line.rfind("NPC|", 0) == 0) {
                 std::vector<std::string> parts;
@@ -238,6 +239,40 @@ void draw_esp(ImDrawList* bg, const OverlayState& st) {
     }
 }
 
+void apply_style() {
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 6.0f;
+    st.ChildRounding = 4.0f;
+    st.FrameRounding = 4.0f;
+    st.GrabRounding = 4.0f;
+    st.TabRounding = 4.0f;
+    st.WindowBorderSize = 1.0f;
+    st.FrameBorderSize = 1.0f;
+    st.WindowPadding = ImVec2(14.0f, 12.0f);
+    st.FramePadding = ImVec2(8.0f, 5.0f);
+    st.ItemSpacing = ImVec2(8.0f, 8.0f);
+
+    ImVec4* c = st.Colors;
+    c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.08f, 0.10f, 0.94f);
+    c[ImGuiCol_ChildBg] = ImVec4(0.09f, 0.10f, 0.13f, 0.90f);
+    c[ImGuiCol_Border] = ImVec4(0.20f, 0.23f, 0.30f, 0.85f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.14f, 0.18f, 1.00f);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.17f, 0.20f, 0.26f, 1.00f);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.22f, 0.26f, 0.34f, 1.00f);
+    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.08f, 0.10f, 1.00f);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.09f, 0.10f, 0.13f, 1.00f);
+    c[ImGuiCol_CheckMark] = ImVec4(0.24f, 0.52f, 0.96f, 1.00f);
+    c[ImGuiCol_SliderGrab] = ImVec4(0.24f, 0.52f, 0.96f, 1.00f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.36f, 0.62f, 1.00f, 1.00f);
+    c[ImGuiCol_Button] = ImVec4(0.14f, 0.17f, 0.23f, 1.00f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.20f, 0.25f, 0.34f, 1.00f);
+    c[ImGuiCol_ButtonActive] = ImVec4(0.24f, 0.52f, 0.96f, 1.00f);
+    c[ImGuiCol_Tab] = ImVec4(0.10f, 0.12f, 0.16f, 1.00f);
+    c[ImGuiCol_TabHovered] = ImVec4(0.18f, 0.22f, 0.30f, 1.00f);
+    c[ImGuiCol_TabSelected] = ImVec4(0.24f, 0.52f, 0.96f, 0.85f);
+    c[ImGuiCol_Text] = ImVec4(0.92f, 0.94f, 0.97f, 1.00f);
+}
+
 void render_loop() {
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, nullptr, nullptr);
@@ -264,9 +299,9 @@ void render_loop() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    ImGui::StyleColorsDark();
-    ImGui::GetStyle().ScaleAllSizes(2.0f);
-    io.FontGlobalScale = 2.0f;
+    apply_style();
+    ImGui::GetStyle().ScaleAllSizes(1.45f);
+    io.FontGlobalScale = 1.65f;
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
     while (g_running.load()) {
@@ -296,20 +331,23 @@ void render_loop() {
         draw_esp(ImGui::GetBackgroundDrawList(), snapshot);
 
         if (g_menu_open.load()) {
-            ImGui::SetNextWindowSize(ImVec2(620.0f, 520.0f), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("InvisibleX", nullptr, ImGuiWindowFlags_NoCollapse)) {
-                if (ImGui::BeginTabBar("Tabs")) {
+            ImGui::SetNextWindowSize(ImVec2(500.0f, 380.0f), ImGuiCond_FirstUseEver);
+            if (ImGui::Begin("INVISIBLEX", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
+                if (ImGui::BeginTabBar("MainTabs")) {
                     if (ImGui::BeginTabItem("Aimbot")) {
                         static bool s_aimbot = false;
                         static bool s_no_recoil = false;
                         static int s_hs_rate = 70;
-                        if (ImGui::Checkbox("Enable Aimbot (On Firing)", &s_aimbot)) {
+                        ImGui::Spacing();
+                        if (ImGui::Checkbox("Aimbot (On Firing)", &s_aimbot)) {
                             queue_cmd(s_aimbot ? "SET aimbot 1" : "SET aimbot 0");
                         }
                         if (ImGui::Checkbox("No Recoil", &s_no_recoil)) {
                             queue_cmd(s_no_recoil ? "SET no_recoil 1" : "SET no_recoil 0");
                         }
-                        if (ImGui::SliderInt("Headshot Rate (%)", &s_hs_rate, 0, 100)) {
+                        ImGui::Spacing();
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::SliderInt("Headshot Rate", &s_hs_rate, 0, 100, "%d%%")) {
                             char buf[32];
                             std::snprintf(buf, sizeof(buf), "SET hs_rate %d", s_hs_rate);
                             queue_cmd(buf);
@@ -320,6 +358,7 @@ void render_loop() {
                     if (ImGui::BeginTabItem("NPC")) {
                         static bool s_loc = false;
                         static bool s_name = false;
+                        ImGui::Spacing();
                         if (ImGui::Checkbox("Player Location", &s_loc)) {
                             std::lock_guard<std::mutex> lk(g_state_mtx);
                             g_state.esp_loc = s_loc;
@@ -334,16 +373,26 @@ void render_loop() {
                     }
 
                     if (ImGui::BeginTabItem("Settings")) {
-                        ImGui::Text("KPM Status: %s", snapshot.kpm_active ? "Active" : "Inactive");
+                        ImGui::Spacing();
+                        ImGui::Text("KPM:");
+                        ImGui::SameLine();
+                        ImGui::TextColored(
+                            snapshot.kpm_active ? ImVec4(0.25f, 0.85f, 0.45f, 1.0f) : ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                            "%s", snapshot.kpm_active ? "Active" : "Inactive"
+                        );
                         ImGui::Text("Target PID: %d", snapshot.target_pid);
                         ImGui::Text("Patch Status: %s", snapshot.working_patches > 0 ? "Active" : "Inactive");
                         ImGui::Text("Working Patches: %d", snapshot.working_patches);
+                        ImGui::TextDisabled("Toggle Key: Volume Up");
+                        ImGui::Spacing();
                         ImGui::Separator();
-                        if (ImGui::Button("Close", ImVec2(180.0f, 54.0f))) {
+                        ImGui::Spacing();
+                        if (ImGui::Button("Close", ImVec2(140.0f, 44.0f))) {
+                            queue_cmd("SET menu 0");
                             g_menu_open.store(false);
                         }
                         ImGui::SameLine();
-                        if (ImGui::Button("Exit", ImVec2(180.0f, 54.0f))) {
+                        if (ImGui::Button("Exit", ImVec2(140.0f, 44.0f))) {
                             queue_cmd("EXIT");
                             g_should_exit.store(true);
                             g_menu_open.store(false);

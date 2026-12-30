@@ -41,3 +41,4 @@ fi
 echo "target pid=$PID ($PKG)"
 "$CLI" hwbp-clear || true
 "$CLI" server 27015 &
+am start -n com.invisiblex.overlay/.MainActivity >/dev/null 2>&1 || true

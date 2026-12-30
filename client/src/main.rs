@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::process;
 
 mod engine;
@@ -55,10 +56,14 @@ pub(crate) fn read_mem(pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, Strin
         len: len as u64,
     };
     let rc = kpm_call(CMD_READ_MEM, &req as *const MemRequest as u64);
-    if rc <= 0 {
-        return Err(format!("read_mem failed (rc={})", rc));
+    if rc > 0 {
+        out.truncate(rc as usize);
+        return Ok(out);
     }
-    out.truncate(rc as usize);
+    let f = fs::File::open(format!("/proc/{}/mem", pid))
+        .map_err(|e| format!("read_mem failed (kpm={}, proc={})", rc, e))?;
+    f.read_exact_at(&mut out, addr)
+        .map_err(|e| format!("read_mem pread failed: {}", e))?;
     Ok(out)
 }
 
@@ -71,11 +76,16 @@ pub(crate) fn write_mem(pid: i32, addr: u64, data: &[u8]) -> Result<usize, Strin
         len: data.len() as u64,
     };
     let rc = kpm_call(CMD_WRITE_MEM, &req as *const MemRequest as u64);
-    if rc <= 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!("write_mem failed (rc={}, err={})", rc, err));
+    if rc > 0 {
+        return Ok(rc as usize);
     }
-    Ok(rc as usize)
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{}/mem", pid))
+        .map_err(|e| format!("write_mem failed (kpm={}, proc={})", rc, e))?;
+    f.write_all_at(data, addr)
+        .map_err(|e| format!("write_mem pwrite failed: {}", e))?;
+    Ok(data.len())
 }
 
 pub(crate) fn find_pid(pkg: &str) -> Result<i32, String> {
