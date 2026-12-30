@@ -5,9 +5,9 @@ use crate::{find_module_base, read_mem, write_mem};
 
 // Free Fire India 1.135.1 (versionCode 2019121492) - libil2cpp.so RVAs and offsets
 const UICONTEXT_GET_INSTANCE_METHODINFO_RVA: u64 = 0x0a448748;
-const UIMODEL_USER_TYPEINFO_RVA: u64 = 0x0a44a410;
 
 const METHODINFO_KLASS_OFF: u64 = 0x20;
+const CLASS_NAME_OFF: u64 = 0x10;
 const CLASS_STATIC_FIELDS_OFF: u64 = 0xb8;
 const UICONTEXT_MODELS_DICT_OFF: u64 = 0x18;
 
@@ -72,15 +72,6 @@ pub fn find_ui_model_user(pid: i32, il2cpp_base: u64) -> Option<u64> {
         return None;
     }
 
-    let got_user_cls = read_u64(pid, il2cpp_base + UIMODEL_USER_TYPEINFO_RVA).ok()?;
-    if !is_valid_ptr(got_user_cls) {
-        return None;
-    }
-    let user_cls = read_u64(pid, got_user_cls).ok()?;
-    if !is_valid_ptr(user_cls) {
-        return None;
-    }
-
     let entries = read_u64(pid, models_dict + DICT_ENTRIES_OFF).ok()?;
     let count = read_i32(pid, models_dict + DICT_COUNT_OFF).ok()?;
     if !is_valid_ptr(entries) || count <= 0 {
@@ -109,8 +100,18 @@ pub fn find_ui_model_user(pid: i32, il2cpp_base: u64) -> Option<u64> {
         if !is_valid_ptr(val) {
             continue;
         }
-        if read_u64(pid, val).ok() == Some(user_cls) {
-            return Some(val);
+        let Ok(klass) = read_u64(pid, val) else { continue };
+        if !is_valid_ptr(klass) {
+            continue;
+        }
+        let Ok(name_ptr) = read_u64(pid, klass + CLASS_NAME_OFF) else { continue };
+        if !is_valid_ptr(name_ptr) {
+            continue;
+        }
+        if let Ok(name_bytes) = read_mem(pid, name_ptr, 12) {
+            if name_bytes == *b"UIModelUser\0" {
+                return Some(val);
+            }
         }
     }
     None
