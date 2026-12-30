@@ -65,6 +65,11 @@ std::atomic<int> g_width{1080};
 std::atomic<int> g_height{2400};
 std::atomic<bool> g_surface_changed{false};
 
+std::atomic<int> g_menu_x{40};
+std::atomic<int> g_menu_y{120};
+std::atomic<int> g_menu_w{500};
+std::atomic<int> g_menu_h{380};
+
 ANativeWindow* g_window = nullptr;
 std::thread g_render_thread;
 std::thread g_net_thread;
@@ -318,18 +323,18 @@ void render_loop() {
         io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
         io.DeltaTime = 1.0f / 60.0f;
         {
-            std::vector<TouchEvt> evs;
-            {
-                std::lock_guard<std::mutex> lk(g_touch_mtx);
-                evs.swap(g_touch_queue);
-            }
-            for (const auto& ev : evs) {
+            std::lock_guard<std::mutex> lk(g_touch_mtx);
+            while (!g_touch_queue.empty()) {
+                TouchEvt ev = g_touch_queue.front();
+                g_touch_queue.erase(g_touch_queue.begin());
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 io.AddMousePosEvent(ev.x, ev.y);
                 if (ev.action == 0) {
                     io.AddMouseButtonEvent(0, true);
+                    break;
                 } else if (ev.action == 1 || ev.action == 3) {
                     io.AddMouseButtonEvent(0, false);
+                    break;
                 }
             }
         }
@@ -346,8 +351,15 @@ void render_loop() {
         draw_esp(ImGui::GetBackgroundDrawList(), snapshot);
 
         if (g_menu_open.load()) {
+            ImGui::SetNextWindowPos(ImVec2(40.0f, 120.0f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(500.0f, 380.0f), ImGuiCond_FirstUseEver);
             if (ImGui::Begin("INVISIBLEX", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
+                ImVec2 wp = ImGui::GetWindowPos();
+                ImVec2 ws = ImGui::GetWindowSize();
+                g_menu_x.store(static_cast<int>(wp.x));
+                g_menu_y.store(static_cast<int>(wp.y));
+                g_menu_w.store(static_cast<int>(ws.x));
+                g_menu_h.store(static_cast<int>(ws.y));
                 if (ImGui::BeginTabBar("MainTabs")) {
                     if (ImGui::BeginTabItem("Aimbot")) {
                         static bool s_aimbot = false;
@@ -492,4 +504,10 @@ Java_com_invisiblex_overlay_OverlayService_nativeIsMenuOpen(JNIEnv*, jobject) {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_invisiblex_overlay_OverlayService_nativeShouldExit(JNIEnv*, jobject) {
     return g_should_exit.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_invisiblex_overlay_OverlayService_nativeGetMenuBounds(JNIEnv* env, jobject, jintArray out) {
+    jint vals[4] = {g_menu_x.load(), g_menu_y.load(), g_menu_w.load(), g_menu_h.load()};
+    env->SetIntArrayRegion(out, 0, 4, vals);
 }
