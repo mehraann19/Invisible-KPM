@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    find_module_base, find_pid, find_unity_tid, kpm_call, probe, read_mem, CMD_HWBP_ADD,
-    CMD_HWBP_CAPS, CMD_HWBP_CLEAR, HwbpRequest,
+    find_module_base, find_pid, find_unity_tid, kpm_call, probe, read_mem, write_mem,
+    CMD_HWBP_ADD, CMD_HWBP_CAPS, CMD_HWBP_CLEAR, HwbpRequest,
 };
 
 // Free Fire India 1.135.1 (versionCode 2019121492)
