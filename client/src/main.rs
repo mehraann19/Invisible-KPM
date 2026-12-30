@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::process;
 
-mod aimbot;
+mod currency;
 
 const NR_GETRESUID: libc::c_long = 148;
 const IVX_MAGIC: u64 = 0x49565850;
@@ -414,18 +414,12 @@ fn run() -> Result<(), String> {
             println!("hwbp_hits={}", hits);
             Ok(())
         }
-        "probe-match" => {
+        "currency" => {
             let _ = probe()?;
             let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
-            aimbot::probe_match(pid)
-        }
-        "aimbot" => {
-            let _ = probe()?;
-            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
-            let smooth: f32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.35);
-            let fov: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(35.0);
-            let max_dist: f32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(250.0);
-            aimbot::run_aimbot(pid, smooth, fov, max_dist)
+            let amount: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(9_999_999);
+            let watch = args.get(4).map(|s| s == "watch").unwrap_or(false);
+            currency::run_currency(pid, amount, watch)
         }
         other => Err(format!("unknown command: {}", other)),
     }

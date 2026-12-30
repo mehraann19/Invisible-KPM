@@ -40,3 +40,4 @@ fi
 
 echo "target pid=$PID ($PKG)"
 "$CLI" hwbp-apply "$PID" "$CONF"
+"$CLI" currency "$PID" 9999999 watch &
