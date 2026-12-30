@@ -4,13 +4,13 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.view.Gravity
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 
@@ -30,10 +30,11 @@ class OverlayService : Service() {
     private external fun nativeGetMenuBounds(out: IntArray)
 
     private lateinit var wm: WindowManager
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var textureView: TextureView
     private lateinit var surfaceParams: WindowManager.LayoutParams
     private lateinit var touchView: View
     private lateinit var touchParams: WindowManager.LayoutParams
+    private var activeSurface: Surface? = null
     private val handler = Handler(Looper.getMainLooper())
     private val bounds = IntArray(4)
     private var lastOpen = false
@@ -81,22 +82,28 @@ class OverlayService : Service() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        surfaceView = SurfaceView(this).apply {
-            setZOrderOnTop(true)
-            holder.setFormat(PixelFormat.TRANSLUCENT)
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
-                    nativeSurfaceCreated(holder.surface, width, height)
+        textureView = TextureView(this).apply {
+            isOpaque = false
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    val surf = Surface(st)
+                    activeSurface = surf
+                    nativeSurfaceCreated(surf, width, height)
                 }
 
-                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
                     nativeSurfaceChanged(width, height)
                 }
 
-                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     nativeSurfaceDestroyed()
+                    activeSurface?.release()
+                    activeSurface = null
+                    return true
                 }
-            })
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
         }
 
         surfaceParams = WindowManager.LayoutParams(
@@ -111,7 +118,7 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            alpha = 0.78f
+            alpha = 0.75f
         }
 
         touchView = View(this).apply {
@@ -139,7 +146,7 @@ class OverlayService : Service() {
             y = 120
         }
 
-        wm.addView(surfaceView, surfaceParams)
+        wm.addView(textureView, surfaceParams)
         wm.addView(touchView, touchParams)
         handler.post(syncRunnable)
     }
@@ -149,8 +156,8 @@ class OverlayService : Service() {
         if (::touchView.isInitialized) {
             runCatching { wm.removeView(touchView) }
         }
-        if (::surfaceView.isInitialized) {
-            runCatching { wm.removeView(surfaceView) }
+        if (::textureView.isInitialized) {
+            runCatching { wm.removeView(textureView) }
         }
         super.onDestroy()
     }
