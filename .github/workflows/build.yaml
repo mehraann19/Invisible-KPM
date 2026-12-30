@@ -54,6 +54,28 @@ jobs:
           cp scripts/invisiblex.sh dist/invisiblex.sh
           cp scripts/patches.conf dist/patches.conf
           chmod 0755 dist/invisiblex dist/invisiblex.sh
+
+      - name: Setup Java and Android SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.5
+
+      - name: Build ImGui Overlay APK
+        working-directory: overlay
+        run: |
+          git clone --depth 1 --branch v1.91.8 https://github.com/ocornut/imgui.git app/src/main/cpp/imgui
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.1.10909125" >/dev/null
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist/InvisibleX-Overlay.apk
+
+      - name: Zip bundle
+        run: |
           cd dist && zip -r ../Invisible-KPM.zip .
 
       - name: Upload artifact

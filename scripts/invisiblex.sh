@@ -39,5 +39,5 @@ if [ -z "$PID" ]; then
 fi
 
 echo "target pid=$PID ($PKG)"
-"$CLI" hwbp-apply "$PID" "$CONF"
-"$CLI" currency "$PID" 9999999 watch &
+"$CLI" hwbp-clear || true
+"$CLI" server 27015 &

@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::process;
 
-mod currency;
+mod engine;
 
 const NR_GETRESUID: libc::c_long = 148;
 const IVX_MAGIC: u64 = 0x49565850;
@@ -10,9 +10,9 @@ const CMD_PROBE: u64 = 0;
 const CMD_READ_MEM: u64 = 1;
 const CMD_WRITE_MEM: u64 = 2;
 const CMD_STATUS: u64 = 3;
-const CMD_HWBP_CAPS: u64 = 4;
-const CMD_HWBP_ADD: u64 = 5;
-const CMD_HWBP_CLEAR: u64 = 6;
+pub(crate) const CMD_HWBP_CAPS: u64 = 4;
+pub(crate) const CMD_HWBP_ADD: u64 = 5;
+pub(crate) const CMD_HWBP_CLEAR: u64 = 6;
 const CMD_HWBP_STAT: u64 = 7;
 
 #[repr(C)]
@@ -25,18 +25,18 @@ struct MemRequest {
 }
 
 #[repr(C)]
-struct HwbpRequest {
-    tid: i32,
-    mode: u32,
-    addr: u64,
-    val_bits: u64,
+pub(crate) struct HwbpRequest {
+    pub(crate) tid: i32,
+    pub(crate) mode: u32,
+    pub(crate) addr: u64,
+    pub(crate) val_bits: u64,
 }
 
-fn kpm_call(cmd: u64, arg: u64) -> i64 {
+pub(crate) fn kpm_call(cmd: u64, arg: u64) -> i64 {
     unsafe { libc::syscall(NR_GETRESUID, IVX_MAGIC, cmd, arg) as i64 }
 }
 
-fn probe() -> Result<u64, String> {
+pub(crate) fn probe() -> Result<u64, String> {
     let ver = kpm_call(CMD_PROBE, 0);
     if ver <= 0 {
         let err = std::io::Error::last_os_error();
@@ -78,7 +78,7 @@ pub(crate) fn write_mem(pid: i32, addr: u64, data: &[u8]) -> Result<usize, Strin
     Ok(rc as usize)
 }
 
-fn find_pid(pkg: &str) -> Result<i32, String> {
+pub(crate) fn find_pid(pkg: &str) -> Result<i32, String> {
     let entries = fs::read_dir("/proc").map_err(|e| format!("failed to read /proc: {}", e))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -212,7 +212,7 @@ fn apply_patches(pid: i32, conf_path: &str, restore: bool) -> Result<usize, Stri
     Ok(applied)
 }
 
-fn find_unity_tid(pid: i32) -> i32 {
+pub(crate) fn find_unity_tid(pid: i32) -> i32 {
     let task_dir = format!("/proc/{}/task", pid);
     if let Ok(entries) = fs::read_dir(&task_dir) {
         for entry in entries.flatten() {
@@ -414,12 +414,9 @@ fn run() -> Result<(), String> {
             println!("hwbp_hits={}", hits);
             Ok(())
         }
-        "currency" => {
-            let _ = probe()?;
-            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
-            let amount: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(9_999_999);
-            let watch = args.get(4).map(|s| s == "watch").unwrap_or(false);
-            currency::run_currency(pid, amount, watch)
+        "server" => {
+            let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(27015);
+            engine::run_server(port)
         }
         other => Err(format!("unknown command: {}", other)),
     }
