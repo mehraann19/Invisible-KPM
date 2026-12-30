@@ -301,7 +301,11 @@ fn read_camera_pos(pid: i32, match_game: u64) -> Option<[f32; 3]> {
 }
 
 fn resolve_match_game(pid: i32, il2cpp_base: u64) -> Option<u64> {
-    let cls = read_u64(pid, il2cpp_base + MATCH_GAME_TYPEINFO_RVA).ok()?;
+    let got = read_u64(pid, il2cpp_base + MATCH_GAME_TYPEINFO_RVA).ok()?;
+    if !is_valid_ptr(got) {
+        return None;
+    }
+    let cls = read_u64(pid, got).ok()?;
     if !is_valid_ptr(cls) {
         return None;
     }
