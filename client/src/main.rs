@@ -1,14 +1,6 @@
-use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::process::{self, Command};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process;
 
 const NR_GETRESUID: libc::c_long = 148;
 const IVX_MAGIC: u64 = 0x49565850;
@@ -261,14 +253,6 @@ fn parse_hwbp_mode(spec: &str) -> Result<(u32, u64), String> {
 }
 
 fn apply_hwbp_patches(pid: i32, conf_path: &str) -> Result<usize, String> {
-    apply_hwbp_patches_filtered(pid, conf_path, None)
-}
-
-fn apply_hwbp_patches_filtered(
-    pid: i32,
-    conf_path: &str,
-    enabled_groups: Option<&HashSet<String>>,
-) -> Result<usize, String> {
     let caps = kpm_call(CMD_HWBP_CAPS, 0);
     if caps <= 0 {
         return Err(format!("hwbp caps unavailable (rc={})", caps));
@@ -280,28 +264,14 @@ fn apply_hwbp_patches_filtered(
         .map_err(|e| format!("failed to read {}: {}", conf_path, e))?;
     let mut bases: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut installed = 0usize;
-    let mut current_group = String::from("default");
 
     for (idx, raw_line) in content.lines().enumerate() {
         if installed >= caps as usize {
             break;
         }
         let line = raw_line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
-        }
-        if line.starts_with('#') {
-            if let Some(rest) = line.strip_prefix("# [group:") {
-                if let Some(g) = rest.split(']').next() {
-                    current_group = g.trim().to_string();
-                }
-            }
-            continue;
-        }
-        if let Some(groups) = enabled_groups {
-            if !groups.contains(&current_group) {
-                continue;
-            }
         }
         let parts: Vec<&str> = line.split(':').collect();
         if parts.len() < 5 {
@@ -442,130 +412,8 @@ fn run() -> Result<(), String> {
             println!("hwbp_hits={}", hits);
             Ok(())
         }
-        "menu" => {
-            let _ = probe()?;
-            let pkg = args.get(2).ok_or("missing package name")?;
-            let conf = args.get(3).ok_or("missing patches.conf path")?;
-            run_menu(pkg, conf)
-        }
         other => Err(format!("unknown command: {}", other)),
     }
-}
-
-fn run_menu(pkg: &str, conf_path: &str) -> Result<(), String> {
-    let pid = find_pid(pkg)?;
-    let groups = Arc::new(Mutex::new({
-        let mut s = HashSet::new();
-        s.insert("switch".to_string());
-        s.insert("reload".to_string());
-        s.insert("head".to_string());
-        s.insert("recoil".to_string());
-        s
-    }));
-
-    {
-        let g = groups.lock().unwrap();
-        let n = apply_hwbp_patches_filtered(pid, conf_path, Some(&g))?;
-        println!("menu armed {} hwbp(s) on pid={}", n, pid);
-    }
-
-    let dir = Path::new(conf_path)
-        .parent()
-        .unwrap_or_else(|| Path::new("/data/local/tmp/invisiblex"));
-    let apk_path = dir.join("overlay.apk");
-    if apk_path.exists() {
-        let _ = Command::new("/system/bin/pm")
-            .args(["install", "-r", apk_path.to_string_lossy().as_ref()])
-            .status();
-    }
-    let _ = Command::new("/system/bin/appops")
-        .args(["set", "com.invisiblex.overlay", "SYSTEM_ALERT_WINDOW", "allow"])
-        .status();
-    let _ = Command::new("/system/bin/am")
-        .args(["start-foreground-service", "-n", "com.invisiblex.overlay/.OverlayService"])
-        .status();
-
-    let mut stream_opt: Option<TcpStream> = None;
-    for _ in 0..20 {
-        if let Ok(s) = TcpStream::connect("127.0.0.1:47391") {
-            stream_opt = Some(s);
-            break;
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-    let mut sock_write = stream_opt.ok_or("failed to connect to OverlayService on 127.0.0.1:47391")?;
-    let sock_read = sock_write
-        .try_clone()
-        .map_err(|e| format!("failed to clone overlay socket: {}", e))?;
-
-    let groups_cl = Arc::clone(&groups);
-    let conf_owned = conf_path.to_string();
-    thread::spawn(move || {
-        let reader = BufReader::new(sock_read);
-        for line in reader.lines().map_while(Result::ok) {
-            let parts: Vec<&str> = line.trim().split_whitespace().collect();
-            if parts.len() == 3 && parts[0] == "toggle" {
-                let key = parts[1].to_string();
-                let on = parts[2] == "1";
-                let mut g = groups_cl.lock().unwrap();
-                if on {
-                    g.insert(key);
-                } else {
-                    g.remove(&key);
-                }
-                if let Err(e) = apply_hwbp_patches_filtered(pid, &conf_owned, Some(&g)) {
-                    eprintln!("menu toggle apply error: {}", e);
-                }
-            }
-        }
-    });
-
-    let mut event_files = Vec::new();
-    for i in 0..12 {
-        let p = format!("/dev/input/event{}", i);
-        if let Ok(f) = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&p)
-        {
-            event_files.push(f);
-        }
-    }
-
-    let mut visible = false;
-    let mut last_toggle = Instant::now() - Duration::from_secs(1);
-    let mut buf = [0u8; 24];
-    loop {
-        if !Path::new(&format!("/proc/{}", pid)).exists() {
-            let _ = kpm_call(CMD_HWBP_CLEAR, 0);
-            let _ = sock_write.write_all(b"quit\n");
-            let _ = sock_write.flush();
-            break;
-        }
-        let mut toggled = false;
-        for f in &mut event_files {
-            while let Ok(n) = f.read(&mut buf) {
-                if n < 24 {
-                    break;
-                }
-                let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
-                let ev_code = u16::from_ne_bytes([buf[18], buf[19]]);
-                let ev_val = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
-                if ev_type == 1 && ev_code == 115 && ev_val == 1 {
-                    toggled = true;
-                }
-            }
-        }
-        if toggled && last_toggle.elapsed() >= Duration::from_millis(300) {
-            last_toggle = Instant::now();
-            visible = !visible;
-            let cmd = if visible { b"show\n".as_slice() } else { b"hide\n".as_slice() };
-            let _ = sock_write.write_all(cmd);
-            let _ = sock_write.flush();
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    Ok(())
 }
 
 fn main() {
