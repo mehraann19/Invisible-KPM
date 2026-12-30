@@ -39,6 +39,7 @@ if [ -z "$PID" ]; then
 fi
 
 echo "target pid=$PID ($PKG)"
+settings put global block_untrusted_touches 0 >/dev/null 2>&1 || true
 "$CLI" hwbp-clear || true
 "$CLI" server 27015 &
 am start -n com.invisiblex.overlay/.MainActivity >/dev/null 2>&1 || true

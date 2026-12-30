@@ -45,8 +45,10 @@ class OverlayService : Service() {
                 Log.i("InvisibleX", "menu_open=$open")
                 if (open) {
                     surfaceParams.flags = surfaceParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    surfaceParams.alpha = 1.0f
                 } else {
                     surfaceParams.flags = surfaceParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    surfaceParams.alpha = 0.78f
                 }
                 wm.updateViewLayout(surfaceView, surfaceParams)
             }
@@ -94,6 +96,7 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            alpha = 0.78f
         }
 
         wm.addView(surfaceView, surfaceParams)
