@@ -40,3 +40,4 @@ fi
 
 echo "target pid=$PID ($PKG)"
 "$CLI" hwbp-apply "$PID" "$CONF"
+"$CLI" aimbot "$PID" 0.35 35.0 250.0 &

@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::process;
 
+mod aimbot;
+
 const NR_GETRESUID: libc::c_long = 148;
 const IVX_MAGIC: u64 = 0x49565850;
 const CMD_PROBE: u64 = 0;
@@ -43,7 +45,7 @@ fn probe() -> Result<u64, String> {
     Ok(ver as u64)
 }
 
-fn read_mem(pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_mem(pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, String> {
     let mut out = vec![0u8; len];
     let req = MemRequest {
         pid,
@@ -60,7 +62,7 @@ fn read_mem(pid: i32, addr: u64, len: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn write_mem(pid: i32, addr: u64, data: &[u8]) -> Result<usize, String> {
+pub(crate) fn write_mem(pid: i32, addr: u64, data: &[u8]) -> Result<usize, String> {
     let req = MemRequest {
         pid,
         flags: 0,
@@ -91,7 +93,7 @@ fn find_pid(pkg: &str) -> Result<i32, String> {
     Err(format!("process {} not running", pkg))
 }
 
-fn find_module_base(pid: i32, lib: &str) -> Result<u64, String> {
+pub(crate) fn find_module_base(pid: i32, lib: &str) -> Result<u64, String> {
     let maps = fs::read_to_string(format!("/proc/{}/maps", pid))
         .map_err(|e| format!("failed to read maps: {}", e))?;
     let mut last_zero_base: Option<u64> = None;
@@ -411,6 +413,19 @@ fn run() -> Result<(), String> {
             let hits = kpm_call(CMD_HWBP_STAT, 0);
             println!("hwbp_hits={}", hits);
             Ok(())
+        }
+        "probe-match" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            aimbot::probe_match(pid)
+        }
+        "aimbot" => {
+            let _ = probe()?;
+            let pid: i32 = args.get(2).ok_or("missing pid")?.parse().map_err(|_| "invalid pid")?;
+            let smooth: f32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.35);
+            let fov: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(35.0);
+            let max_dist: f32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(250.0);
+            aimbot::run_aimbot(pid, smooth, fov, max_dist)
         }
         other => Err(format!("unknown command: {}", other)),
     }
