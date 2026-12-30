@@ -6,6 +6,7 @@ import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -41,6 +42,7 @@ class OverlayService : Service() {
             val open = nativeIsMenuOpen()
             if (open != lastMenuOpen) {
                 lastMenuOpen = open
+                Log.i("InvisibleX", "menu_open=$open")
                 if (open) {
                     surfaceParams.flags = surfaceParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 } else {
@@ -75,7 +77,7 @@ class OverlayService : Service() {
                 }
             })
             setOnTouchListener { _, ev ->
-                nativeOnTouch(ev.actionMasked, ev.rawX, ev.rawY)
+                nativeOnTouch(ev.actionMasked, ev.x, ev.y)
                 true
             }
         }

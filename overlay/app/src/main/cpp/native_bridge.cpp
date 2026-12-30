@@ -49,10 +49,14 @@ OverlayState g_state;
 std::mutex g_cmd_mtx;
 std::vector<std::string> g_pending_cmds;
 
+struct TouchEvt {
+    int action;
+    float x;
+    float y;
+};
+
 std::mutex g_touch_mtx;
-float g_touch_x = 0.0f;
-float g_touch_y = 0.0f;
-bool g_touch_down = false;
+std::vector<TouchEvt> g_touch_queue;
 
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_menu_open{true};
@@ -314,9 +318,20 @@ void render_loop() {
         io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
         io.DeltaTime = 1.0f / 60.0f;
         {
-            std::lock_guard<std::mutex> lk(g_touch_mtx);
-            io.AddMousePosEvent(g_touch_x, g_touch_y);
-            io.AddMouseButtonEvent(0, g_touch_down);
+            std::vector<TouchEvt> evs;
+            {
+                std::lock_guard<std::mutex> lk(g_touch_mtx);
+                evs.swap(g_touch_queue);
+            }
+            for (const auto& ev : evs) {
+                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                io.AddMousePosEvent(ev.x, ev.y);
+                if (ev.action == 0) {
+                    io.AddMouseButtonEvent(0, true);
+                } else if (ev.action == 1 || ev.action == 3) {
+                    io.AddMouseButtonEvent(0, false);
+                }
+            }
         }
 
         ImGui_ImplOpenGL3_NewFrame();
@@ -461,13 +476,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_invisiblex_overlay_OverlayService_nativeOnTouch(
     JNIEnv*, jobject, jint action, jfloat x, jfloat y) {
     std::lock_guard<std::mutex> lk(g_touch_mtx);
-    g_touch_x = x;
-    g_touch_y = y;
-    if (action == 0 || action == 2) {
-        g_touch_down = true;
-    } else if (action == 1 || action == 3) {
-        g_touch_down = false;
-    }
+    g_touch_queue.push_back(TouchEvt{action, x, y});
 }
 
 extern "C" JNIEXPORT void JNICALL
